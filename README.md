@@ -124,7 +124,7 @@ The `sidebar.content` slot shows:
 - **click a row** to open that subagent's session;
 - **click `✕`** on a row to force-stop that subagent.
 
-Status glyphs: `●` running, `✓` idle/done, `⚠` error, `✕` interrupted, `■` stopped.
+Status glyphs: `○` starting, `●` running, `↻` retrying, `✓` idle/done, `⚠` error, `✕` interrupted, `■` stopped.
 
 ## How it works
 
