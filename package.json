@@ -1,0 +1,57 @@
+{
+  "name": "opencode-extended-subagent",
+  "version": "1.1.0",
+  "description": "Subagent orchestration plugin for OpenCode v2: explicit spawn/swarm contracts, agent-mesh messaging, feedback groups, persistent timers, restart recovery, and a live subagent sidebar.",
+  "type": "module",
+  "license": "GPL-3.0-only",
+  "author": "ItheaValgulious",
+  "homepage": "https://github.com/itheamyvalgulious/opencode-extended-subagent#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/itheamyvalgulious/opencode-extended-subagent.git"
+  },
+  "bugs": {
+    "url": "https://github.com/itheamyvalgulious/opencode-extended-subagent/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "subagent",
+    "multi-agent",
+    "agent-orchestration",
+    "agent-mesh",
+    "tui",
+    "sidebar",
+    "typescript"
+  ],
+  "exports": {
+    ".": "./index.ts",
+    "./tui": "./tui.ts",
+    "./rpc": "./rpc.ts"
+  },
+  "files": [
+    "index.ts",
+    "tui.ts",
+    "rpc.ts",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE",
+    "tsconfig.json"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "peerDependencies": {
+    "@opentui/core": ">=0.5.12",
+    "@opentui/solid": ">=0.5.12",
+    "solid-js": ">=1.9.0"
+  },
+  "devDependencies": {
+    "@opencode/plugin": "2.0.18",
+    "@opentui/core": "0.5.12",
+    "@opentui/solid": "0.5.12",
+    "@types/node": "^24.0.0",
+    "solid-js": "1.9.12",
+    "typescript": "^5.9.0"
+  }
+}
