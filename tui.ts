@@ -34,6 +34,31 @@ const STATUS_SHORT: Record<MeshAgentStatus, string> = {
   stopped: "stop",
 }
 
+type SidebarSessionNode = {
+  id: string
+  title: string
+  agent: string
+  model: string
+  cost: number
+  parentID: string
+  createdAt: number
+  depth: number
+}
+
+type SidebarState = {
+  mesh: MeshListOutput | null
+  tree: SidebarSessionNode[]
+  treeRoot: string | null
+}
+
+type SessionListPage = Awaited<ReturnType<TuiPluginNS.Context["client"]["session"]["list"]>>
+type SessionListChild = SessionListPage["data"][number]
+
+const TREE_NODE_LIMIT = 300
+const VISIBLE_TREE_LIMIT = 100
+const TREE_DEPTH_LIMIT = 10
+const TREE_PAGES_PER_PARENT = 10
+
 const STATUS_GLYPH: Record<MeshAgentStatus, string> = {
   starting: "○",
   busy: "●",
@@ -208,59 +233,157 @@ function MeshSidebar(
 ): ReturnType<typeof box> {
   const rpc = context.client.rpc(MeshRpc)
 
-  // Use storage.memory for cache that survives component remounts
+  // Use storage.memory for cache that survives component remounts. The key
+  // carries a shape version: `storage.memory` is shared across plugin
+  // generations, so a store created by an older build would otherwise come
+  // back without newer fields (e.g. `tree`) and crash the first render.
+  const cacheKey = `extended-subagent.sidebar.v2.${props.sessionID}`
   const [cache, setCache] = context.storage
-    ? context.storage.memory<{ mesh: MeshListOutput | null }>(`extended-subagent.mesh.${props.sessionID}`, {
-        initial: { mesh: null },
+    ? context.storage.memory<SidebarState>(cacheKey, {
+        initial: { mesh: null, tree: [], treeRoot: null },
       })
     : (() => {
-        const [get, set] = createSignal<{ mesh: MeshListOutput | null }>({ mesh: null })
-        return [get(), (fn: (d: { mesh: MeshListOutput | null }) => void) => fn(get())] as const
+        const [get, set] = createSignal<SidebarState>({ mesh: null, tree: [], treeRoot: null })
+        return [get(), (fn: (d: SidebarState) => void) => fn(get())] as const
       })()
+
+  // Heal a store restored from an older shape before the first render reads it.
+  setCache((draft) => {
+    if (!Array.isArray(draft.tree)) draft.tree = []
+    if (draft.treeRoot === undefined) draft.treeRoot = null
+    if (draft.mesh === undefined) draft.mesh = null
+  })
 
   let alive = true
   let fetching = false
-  let refetchQueued = false
+  let queued = false
+  let pendingTarget: string | null = null
+  let activeRequest = 0
+  let refreshTimer: ReturnType<typeof setTimeout> | undefined
 
-  const fetchMesh = async (targetSessionID: string) => {
+  const listMeshWithRetry = async (targetSessionID: string): Promise<MeshListOutput> => {
+    let error: unknown = new Error("mesh list failed")
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        return (await rpc.list({ sessionID: targetSessionID })) as MeshListOutput
+      } catch (e) {
+        error = e
+        if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 200 * attempt))
+      }
+    }
+    throw error
+  }
+
+  const formatSessionModel = (model: unknown): string => {
+    if (typeof model === "string") return model
+    if (model && typeof model === "object" && !Array.isArray(model)) {
+      const ref = model as { providerID?: unknown; id?: unknown; variant?: unknown }
+      const provider = typeof ref.providerID === "string" ? ref.providerID : ""
+      const id = typeof ref.id === "string" ? ref.id : ""
+      const variant = typeof ref.variant === "string" && ref.variant ? `#${ref.variant}` : ""
+      const label = provider && id ? `${provider}/${id}` : id || provider || "session"
+      return `${label}${variant}`
+    }
+    return "session"
+  }
+
+  const collectSessionTree = async (rootID: string, request: number): Promise<SidebarSessionNode[]> => {
+    const nodes: SidebarSessionNode[] = []
+    const seen = new Set<string>([rootID])
+    const queue: Array<{ id: string; depth: number }> = [{ id: rootID, depth: 0 }]
+    while (queue.length > 0 && nodes.length < TREE_NODE_LIMIT) {
+      const current = queue.shift()
+      if (!current || current.depth >= TREE_DEPTH_LIMIT) continue
+      let cursor: string | undefined
+      for (let page = 0; page < TREE_PAGES_PER_PARENT; page += 1) {
+        if (!alive || request !== activeRequest) return nodes
+        let response: SessionListPage
+        try {
+          response = cursor === undefined
+            ? await context.client.session.list({ parentID: current.id, order: "desc" })
+            : await context.client.session.list({ parentID: current.id, order: "desc", cursor })
+        } catch {
+          break
+        }
+        for (const child of response.data ?? []) {
+          if (!child?.id || seen.has(child.id)) continue
+          seen.add(child.id)
+          nodes.push({
+            id: child.id,
+            title: child.title || child.id,
+            agent: child.agent || "session",
+            model: formatSessionModel(child.model),
+            cost: Number(child.cost ?? 0) || 0,
+            parentID: current.id,
+            createdAt: Number(child.time?.created ?? 0) || 0,
+            depth: current.depth + 1,
+          })
+          queue.push({ id: child.id, depth: current.depth + 1 })
+          if (nodes.length >= TREE_NODE_LIMIT) break
+        }
+        const next = response.cursor?.next ?? undefined
+        if (!next || next === cursor) break
+        cursor = next
+      }
+    }
+    return nodes.sort((a, b) => b.createdAt - a.createdAt)
+  }
+
+  const refresh = async (targetSessionID: string) => {
     if (!alive || !targetSessionID) return
     if (fetching) {
-      // A refresh arrived while one is in flight: remember it and run once
-      // more after the current fetch settles instead of dropping it.
-      refetchQueued = true
+      queued = true
+      pendingTarget = targetSessionID
       return
     }
     fetching = true
+    const request = ++activeRequest
     try {
-      const out = (await rpc.list({ sessionID: targetSessionID })) as MeshListOutput
-      if (alive && out) {
-        setCache((draft) => {
-          draft.mesh = out
-        })
-      }
+      const mesh = await listMeshWithRetry(targetSessionID)
+      if (!alive || request !== activeRequest || !mesh) return
+      const treeRoot = mesh.root && mesh.root.length > 0 ? mesh.root : targetSessionID
+      const tracked = new Set(mesh.agents.map((agent) => agent.id))
+      const tree = (await collectSessionTree(treeRoot, request)).filter((node) => !tracked.has(node.id))
+      if (!alive || request !== activeRequest) return
+      setCache((draft) => {
+        draft.mesh = mesh
+        draft.tree = tree
+        draft.treeRoot = treeRoot
+      })
     } catch {
       // server plugin not loaded or session unknown — keep showing the last state
     } finally {
       fetching = false
-      if (alive && refetchQueued) {
-        refetchQueued = false
-        void fetchMesh(props.sessionID)
+      if (alive && queued) {
+        queued = false
+        const next = pendingTarget ?? props.sessionID
+        pendingTarget = null
+        void refresh(next)
       }
     }
+  }
+
+  const requestRefresh = () => {
+    if (!alive) return
+    if (refreshTimer !== undefined) return
+    refreshTimer = setTimeout(() => {
+      refreshTimer = undefined
+      void refresh(props.sessionID)
+    }, 150)
   }
 
   // Fetch when sessionID changes or on mount
   createEffect(() => {
     const id = props.sessionID
-    if (id) void fetchMesh(id)
+    if (id) void refresh(id)
   })
 
   // Listen to server updated events
   const offEvent = rpc.events.on("updated", (ev) => {
     const current = props.sessionID
     const root = ev.data?.root
-    if (!root || root === current || root === cache.mesh?.root) {
-      void fetchMesh(current)
+    if (!root || root === current || root === cache.mesh?.root || root === cache.treeRoot) {
+      requestRefresh()
     }
   })
 
@@ -268,7 +391,7 @@ function MeshSidebar(
   const eventCleanups: Array<() => void> = []
   if (context.data?.on) {
     const onEvent = () => {
-      void fetchMesh(props.sessionID)
+      requestRefresh()
     }
     eventCleanups.push(
       context.data.on("session.status", onEvent),
@@ -283,6 +406,10 @@ function MeshSidebar(
 
   onCleanup(() => {
     alive = false
+    if (refreshTimer !== undefined) {
+      clearTimeout(refreshTimer)
+      refreshTimer = undefined
+    }
     offEvent()
     for (const dispose of eventCleanups) dispose()
   })
@@ -303,7 +430,7 @@ function MeshSidebar(
           variant: out.stopped ? "warning" : "error",
           duration: 3000,
         })
-        await fetchMesh(props.sessionID)
+        await refresh(props.sessionID)
       } catch (e) {
         context.ui.toast.show({
           title: "Subagent",
@@ -348,20 +475,47 @@ function MeshSidebar(
     )
   }
 
+  const sessionNodeRow = (node: SidebarSessionNode) => {
+    const pal = livePalette()
+    const indent = "  ".repeat(Math.max(0, Math.min(node.depth - 1, 3)))
+    const line1 = `${indent}· ${clip(node.title, 30 - indent.length)}`
+    const line2 = `  ${indent}linked · ${clip(node.agent, 18)} · ${clip(shortModel(node.model), 20)} · ${fmtCost(node.cost)}`
+    return box(
+      { width: "100%", overflow: "hidden", onMouseDown: () => navigateToSession(node.id) },
+      [text({ fg: pal.textMuted }, [line1]), text({ fg: pal.textMuted }, [line2])],
+    )
+  }
+
   return box({}, [
     () => {
       const mesh = cache.mesh
-      if (!mesh || mesh.agents.length === 0) return null
-      const count = mesh.agents.length
+      const meshAgents = Array.isArray(mesh?.agents) ? (mesh?.agents ?? []) : []
+      const linked = (Array.isArray(cache.tree) ? cache.tree : []).slice(0, VISIBLE_TREE_LIMIT)
+      if (meshAgents.length === 0 && linked.length === 0) return null
+      const peerGroups = Array.isArray(mesh?.peerMessaging) ? mesh.peerMessaging : []
       const peer =
-        mesh.peerMessaging.length > 0
-          ? ` · peer:${mesh.peerMessaging.map((g) => (g === "*" ? "all" : clip(g, 16))).join(",")}`
+        peerGroups.length > 0
+          ? ` · peer:${peerGroups.map((g) => (g === "*" ? "all" : clip(g, 16))).join(",")}`
           : ""
-      const headerText = clip(`Subagents ${count} · ${fmtCost(mesh.totalCost)}${peer}`, 64)
+      const linkedSuffix = linked.length > 0 ? ` · +${linked.length} linked` : ""
+      const headerText =
+        meshAgents.length > 0
+          ? clip(`Subagents ${meshAgents.length} · ${fmtCost(mesh?.totalCost ?? 0)}${peer}${linkedSuffix}`, 64)
+          : clip(`Sessions ${linked.length}`, 64)
 
       return box({ width: "100%", overflow: "hidden", flexDirection: "column", paddingLeft: 0 }, [
         text({ fg: livePalette().text, bold: true }, [headerText]),
-        box({ width: "100%", overflow: "hidden", flexDirection: "column" }, mesh.agents.map((a) => agentRow(a))),
+        box(
+          { width: "100%", overflow: "hidden", flexDirection: "column" },
+          // Newest first across both groups, so a freshly spawned agent always
+          // sits above older tracked agents and older linked sessions.
+          [
+            ...meshAgents.map((agent) => ({ at: agent.createdAt, render: () => agentRow(agent) })),
+            ...linked.map((node) => ({ at: node.createdAt, render: () => sessionNodeRow(node) })),
+          ]
+            .sort((a, b) => b.at - a.at)
+            .map((row) => row.render()),
+        ),
       ])
     },
   ])

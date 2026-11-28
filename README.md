@@ -19,6 +19,8 @@ English | [简体中文](./README.zh-CN.md)
   feedback group.
 - **Feedback groups** — when every member of a group reaches a terminal state (`idle` / `error` / `interrupted` /
   `stopped`), the parent is woken once with the full status list. A later `agent_send` / `broadcast` re-arms the group.
+  Each instance only drives sessions of its own location, and the completion claim lives in shared storage, so
+  having several directories open — or reloading the plugin — never produces duplicate wake-ups.
 - **Agent mesh** — list, read, message, interrupt and stop any agent; subagents can proactively report to their parent.
 - **Consent-gated peer messaging** — subagent↔subagent messages are refused until the main agent enables them, and the
   main agent may only do that with the user's explicit consent.
@@ -102,10 +104,10 @@ This creates `audit-1`, `audit-2`, `audit-3` in the same group.
 | --- | --- | --- |
 | `spawn` | `prompt`, `name`, `model`, `variant`, `group`, `agent?` | Create one subagent. `name` must be unique in the mesh; `model` is `provider/model-id`; `variant` must be supported by that model; `agent` defaults to `general`. |
 | `swarm` | `prompt`, `items`, `name`, `model`, `variant`, `group`, `agent?` | Create `items.length` subagents. Every `{{fill}}` in `prompt` is replaced by an item; members are named `name-1..N`. |
-| `broadcast` | `group`, `text` | Send one message to every member of a group. Re-arms the group's completion notification. |
+| `broadcast` | `group`, `text` | Send one message to every member of a group. Re-arms the group's completion notification. When called from a subagent, requires peer-messaging consent. |
 | `agent_list` | — | List every agent in the mesh (root + subagents) with live status, plus active timers and peer-messaging state. Use it for discovery, **not** for polling. |
 | `agent_read` | `target`, `tail?`, `limit?` | Read an agent's recent conversation. `target` is a subagent name/id, or `parent` / `main` / `self` from inside a subagent. |
-| `agent_send` | `target`, `text` | Message any agent. Main → subagent: queued while busy, starts it when idle. Subagent → `parent`: proactive report. Subagent → peer: gated by `allow_peer_messaging`. |
+| `agent_send` | `target`, `text` | Message any agent. Main → subagent: steering input, read at its next step boundary even mid-turn. Subagent → `parent`: proactive report. Subagent → peer: gated by `allow_peer_messaging`. |
 | `agent_interrupt` | `target` | Interrupt the current turn; the subagent stays alive with its full context. |
 | `agent_stop` | `target` | Force-stop a subagent (terminal state; the session is kept). |
 | `allow_peer_messaging` | `enabled`, `group?` | Main-agent-only gate for subagent↔subagent messaging. Omit `group` to affect all groups. Only call with explicit user consent. |
@@ -119,10 +121,11 @@ subagent session, so agents know the group semantics, the no-polling rule and th
 
 The `sidebar.content` slot shows:
 
-- one row per subagent: status glyph, name, model, group, recursive cost;
-- a header with the agent count, total cost and peer-messaging state;
-- **click a row** to open that subagent's session;
-- **click `✕`** on a row to force-stop that subagent.
+- one row per tracked subagent: status glyph, name, model, group, recursive cost;
+- linked rows for other child sessions under the current root (for example intermediate native sessions): title, agent, model and cost, click to navigate but read-only;
+- a header with the agent count, total cost, peer-messaging state and linked-session count;
+- **click a row** to open that session;
+- **click `✕`** on a tracked subagent row to force-stop it.
 
 Status glyphs: `○` starting, `●` running, `↻` retrying, `✓` idle/done, `⚠` error, `✕` interrupted, `■` stopped.
 
@@ -136,11 +139,16 @@ Status glyphs: `○` starting, `●` running, `↻` retrying, `✓` idle/done, `
 
 - **Sessions**: `spawn` creates a real child session with `parentID`, the requested agent/model/variant, and then sends
   the initial prompt. Subagent sessions therefore stay out of the root session picker in the TUI and web UI.
-- **Registry**: the mesh is persisted under the `mesh.registry.v1` storage key. `spawn` persists before broadcasting an
-  `updated` event, so the sidebar never shows a half-created agent.
+- **Registry**: each mesh agent is persisted under its own `mesh.agent.v2.<sessionID>` storage key; notifications,
+  timers, peer-messaging state, recovery claims and leadership each have their own per-entity keys — there is no
+  longer a shared metadata blob. `spawn` writes the agent record before broadcasting an `updated` event, so the
+  sidebar never shows a half-created agent. Legacy monolithic registries (`mesh.registry.v1`, `mesh.meta.v2`) are
+  migrated into per-entity keys once on load and then removed.
+- **Mesh roots**: the root is resolved through the real OpenCode session-parent chain, not only through tracked mesh
+  agents. Mesh agents spawned through an intermediate native session therefore stay in the same root mesh.
 - **Multiple plugin instances**: the host loads one plugin instance per location, and each holds its own in-memory mesh.
-  RPC `list`/`stop` read the shared storage registry and merge live state from the serving instance, so the sidebar can
-  route to any instance.
+  RPC `list`/`stop`, messaging tools and `agent_list` read per-agent records from shared storage and merge live state
+  from the serving instance, so the sidebar can route to any instance.
 - **Cost**: per-agent cost comes from the session record; recursive cost adds all descendants. The sidebar total sums the
   visible tree.
 
@@ -156,21 +164,46 @@ Two independent locks:
 ## Restart recovery
 
 - **Timers** are stored with their fire time. After a restart they are rebuilt with the remaining delay, in chunks for
-  very long delays; a timer that expired while the server was down fires once at startup. The id sequence continues from
-  the highest persisted id.
+  very long delays; a timer that expired while the server was down fires once at startup. Timer ids are timestamp based,
+  so two instances can never collide.
 - **Agents** are persisted together with their group state and initial prompt. After startup the plugin reconciles once:
   - terminal agents (`idle` / `error` / `interrupted` / `stopped`) are left untouched — a user interrupt is not undone;
   - agents whose session was deleted are removed from the mesh;
   - agents that never received their first prompt get the initial prompt again;
   - agents that were busy are compared on token/cost progress. Progress means the work actually finished → `idle`; zero
-    progress means the restart killed it → the original instruction is re-sent and the agent stays `busy`.
+    progress means the restart killed it → a restart notification is sent so the agent continues from its intact
+    session history, and the agent stays `busy`.
 - Reconciliation runs once. Normal events keep flowing during recovery; the first terminal event wins, so no duplicate
   completion notification is sent.
 
+## Multi-instance safety
+
+OpenCode loads one plugin instance per location, and a plugin reload leaves the previous generation running. Several
+instances therefore coexist and all see the same session events, so every side effect has to survive being attempted N
+times. State is stored one key per entity and every repeated effect goes through a shared claim:
+
+- **State layout** — `mesh.agent.v2.<id>`, `mesh.notify.v2.<parent>.<group>`, `mesh.timer.v2.<id>`,
+  `mesh.timer.fire.v2.<id>`, `mesh.peer.v2.<root>`, `mesh.recover.v2.<agent>`, `mesh.leader.v2.<location>`.
+  No monolithic metadata blob: a blob
+  shared by N instances is a clobber magnet (one instance that does not know a group wipes its flag, one that does not
+  know a timer wipes the timer).
+- **Leadership** — one instance per location (`mesh.leader.v2.<location>`, newest generation wins, 20 s stale timeout)
+  runs restart reconciliation and re-delivers missed notifications. Everything else stays per-instance.
+- **Group completion** — the signature is the completion *round* (`group|member:turns`, member order normalised), not
+  status/`updatedAt`. The claim key doubles as the durable "already announced" record, so a reload can neither repeat
+  an announcement nor lose one. Claims written by older versions are adopted on first use instead of re-announcing
+  every historical group.
+- **Timers** — one record per timer; firing takes a per-timer claim, so the N armed copies announce once.
+- **Status writes** — a status event that does not change the status is a no-op. Previously every instance rewrote the
+  record (new `updatedAt`) on every event, which is what made notification signatures unstable.
+- **Sends** — `agent_send` delivers steering input (read at the target's next step boundary), never a queued prompt.
+  Queued prompts are only promoted when a turn ends normally, so any interrupt parks them forever.
+
 ## Notes and limitations
 
-- Native `task`/`subagent` tools are not part of the mesh: they have no name/model/variant/group, no sidebar entry and no
-  group wake-up. Use `spawn`/`swarm` when you want orchestration.
+- Native `task`/`subagent` tools are not part of the mesh: they have no name/model/variant/group, no tracked status,
+  no stop action and no group wake-up. If they are children of the current root, the sidebar shows them as read-only
+  linked sessions. Use `spawn`/`swarm` when you want orchestration.
 - Because mesh sessions carry `parentID`, the TUI and web root session pickers hide them; open them from the sidebar.
   The raw `GET /api/session` endpoint still returns every session, including children. Sessions created before 1.1.0 have
   no `parentID` and may still appear in the root list.

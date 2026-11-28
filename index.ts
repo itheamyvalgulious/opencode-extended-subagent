@@ -11,7 +11,11 @@
  *    (subagent-to-subagent messaging is gated behind allow_peer_messaging,
  *    which the main agent may only enable with explicit user consent)
  *  - feedback groups: one notification to the parent when the whole group
- *    reaches a terminal state
+ *    reaches a terminal state. The plugin is loaded once per location while the
+ *    session event stream is server-wide, so each instance only drives sessions
+ *    of its own location and the completion claim itself lives in shared
+ *    storage — a completion is announced exactly once across instances and
+ *    across plugin reloads
  *  - set_timer for self-wakeups
  *  - RPC surface (list/stop + updated events) consumed by the sidebar UI (tui.ts)
  *
@@ -26,7 +30,7 @@ import type { MeshAgentInfo, MeshAgentStatus } from "./rpc.ts"
 // ── Constants ─────────────────────────────────────────────────────────────
 
 const PLUGIN_ID = "extended.subagent"
-const PLUGIN_VERSION = "1.1.0"
+const PLUGIN_VERSION = "1.3.0"
 const DEFAULT_AGENT = "general"
 const PART_LIMIT = 300
 const DEFAULT_TAIL = 6
@@ -34,7 +38,45 @@ const NAME_LIMIT = 40
 const FILL_TOKEN = "{{fill}}"
 const VARIANTS = ["low", "medium", "high", "xhigh", "max"] as const
 const COST_CACHE_TTL = 2500
-const REGISTRY_KEY = "mesh.registry.v1"
+const LEGACY_REGISTRY_KEY = "mesh.registry.v1"
+const AGENT_KEY_PREFIX = "mesh.agent.v2."
+/**
+ * Legacy monolithic metadata key. Written by <= 1.2.1 and read once at boot,
+ * then migrated into the per-entity keys below and removed. New code never
+ * writes it: a single blob shared by N instances is a clobber magnet (one
+ * instance that does not know a group wipes its `notified` flag, one instance
+ * that does not know a timer wipes it, and so on).
+ */
+const LEGACY_META_KEY = "mesh.meta.v2"
+/** Per-group notification state; also the cross-instance claim. */
+const NOTIFY_KEY_PREFIX = "mesh.notify.v2."
+/** One key per timer, so unrelated writes can never drop a pending timer. */
+const TIMER_KEY_PREFIX = "mesh.timer.v2."
+/** One key per fired timer, so only one instance announces a given timer. */
+const TIMER_FIRE_KEY_PREFIX = "mesh.timer.fire.v2."
+/** One key per mesh root holding the peer-messaging allowlist. */
+const PEER_KEY_PREFIX = "mesh.peer.v2."
+/** One key per agent holding the post-restart re-drive claim. */
+const RECOVER_KEY_PREFIX = "mesh.recover.v2."
+/** Per-location leadership: exactly one instance drives recovery. */
+const LEADER_KEY_PREFIX = "mesh.leader.v2."
+const LEADER_HEARTBEAT_MS = 5_000
+/** A leader that stops heartbeating this long is replaced by any survivor. */
+const LEADER_STALE_MS = 20_000
+/** A completion already claimed within this window is not notified again. */
+const NOTIFY_CLAIM_MS = 5_000
+/** Grace period after writing the claim, so concurrent instances see it. */
+const NOTIFY_CLAIM_WAIT_MS = 350
+/** Window in which a second instance may not re-drive the same agent. */
+const RECOVER_CLAIM_MS = 10 * 60_000
+/** Same, for one timer firing. */
+const TIMER_FIRE_CLAIM_MS = 60_000
+/** A completion older than this is never re-announced after a restart. */
+const MISSED_NOTIFY_WINDOW_MS = 10 * 60_000
+/** How long a resolved session ownership is trusted. */
+const OWNERSHIP_TTL_MS = 30_000
+const MAX_SCAN_PAGES = 100
+const MAX_SCAN_LIMIT = 500
 /** Node setTimeout ceiling (~24.8d); longer timers are re-armed in chunks. */
 const MAX_TIMEOUT_MS = 2147483647
 
@@ -66,6 +108,8 @@ type MeshAgent = {
   createdAt: number
   updatedAt: number
   cost: number
+  /** Exact first prompt, retained while the agent may still need redelivery. */
+  initialPrompt?: string
 }
 
 type GroupState = {
@@ -104,7 +148,7 @@ type SessionInfo = {
     reasoning?: number
     cache?: { read?: number; write?: number }
   }
-  location?: { directory?: string }
+  location?: { directory?: string; workspaceID?: string }
 }
 
 type SessionMessage = {
@@ -208,7 +252,7 @@ You orchestrate subagents through the extended-subagent plugin:
 - \`broadcast(group, text)\` — Send one message to every subagent of one of your groups at once.
 - \`agent_list()\` — List every agent in your mesh (subagents + root) with live status, plus your active timers. NEVER poll it to check completion: group completion wakes you automatically.
 - \`agent_read(target, tail?, limit?)\` — Read the recent conversation of any agent (subagent, or "parent"/"main" when you run as a subagent). \`tail\` = last N messages (default ${DEFAULT_TAIL}).
-- \`agent_send(target, text)\` — Send a message to any agent: to a subagent (queued while it is busy), or to your own parent when you run as a subagent ("parent"). Subagent-to-subagent sending is only permitted after you call \`allow_peer_messaging\`.
+- \`agent_send(target, text)\` — Send a message to any agent: to a subagent (steering input, read at its next step boundary even mid-turn), or to your own parent when you run as a subagent ("parent"). Subagent-to-subagent sending is only permitted after you call \`allow_peer_messaging\`.
 - \`agent_interrupt(target)\` — Interrupt a subagent's current turn; it stays alive with full context.
 - \`agent_stop(target)\` — Force-stop a subagent (terminal state, kept in the list as stopped).
 - \`allow_peer_messaging(enabled, group?)\` — Gate for subagent-to-subagent messaging. ONLY call it after the user EXPLICITLY consented to subagents talking to each other; the tool is the technical gate, the consent rule is yours to enforce. Omit \`group\` to allow all groups, or pass one group id.
@@ -283,7 +327,20 @@ export default {
     const timers = new Map<string, TimerState>()
     /** Live status of root (non-tracked) sessions, for agent_list completeness. */
     const rootStatus = new Map<string, MeshAgentStatus>()
-    let timerSeq = 0
+    /** Cached parent pointers while walking the real OpenCode session tree. */
+    const sessionParents = new Map<string, string | null>()
+    /** Set at the start of plugin cleanup; queued storage writes must not run after it. */
+    let disposed = false
+    /**
+     * Instance identity for cross-instance coordination. Every (re)load of the
+     * plugin creates a new generation; leaked generations of the same location
+     * keep running, so anything with a side effect needs a shared claim.
+     */
+    const instanceId = `${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}`
+    const instanceGen = Date.now()
+    let isLeader = false
+    let leaderLogged = false
+    let leaderTimer: ReturnType<typeof setTimeout> | undefined
     const costCache = new Map<string, { at: number; cost: number; tokens?: MeshAgentTokensShape }>()
 
     type MeshAgentTokensShape = {
@@ -306,26 +363,257 @@ export default {
       } catch { /* ignore */ }
     }
 
+    // ── Location ownership ────────────────────────────────────────────────
+
+    /**
+     * One plugin instance is loaded per location (a directory + workspace), yet
+     * every instance receives the server-wide session event stream and restores
+     * the same global mesh records. Only the instance that hosts a session may
+     * drive it: otherwise every other location reacts to the same event (status
+     * flips, group-complete notifications, restart re-drives) and duplicates it.
+     */
+    const locationMatches = (
+      observed: { directory?: unknown; workspaceID?: unknown } | null | undefined,
+    ): boolean => {
+      if (!observed || !ctx.location) return false
+      if (typeof observed.directory !== "string" || observed.directory !== ctx.location.directory) return false
+      const own = typeof ctx.location.workspaceID === "string" ? ctx.location.workspaceID : null
+      const seen = typeof observed.workspaceID === "string" ? observed.workspaceID : null
+      return own === seen
+    }
+
+    const ownershipCache = new Map<string, { at: number; owned: boolean }>()
+    const ownershipInFlight = new Map<string, Promise<boolean>>()
+
+    /**
+     * True when this instance hosts the session. Unresolvable lookups are not
+     * cached, so a transient failure recovers on the next event. Without a
+     * location (bare hosts, tests) every session is considered local.
+     */
+    const ownsSession = async (sessionID: string): Promise<boolean> => {
+      if (!ctx.location) return true
+      const cached = ownershipCache.get(sessionID)
+      if (cached && Date.now() - cached.at < OWNERSHIP_TTL_MS) return cached.owned
+      const inFlight = ownershipInFlight.get(sessionID)
+      if (inFlight) return inFlight
+      const resolution = (async () => {
+        try {
+          const info = (await ctx.session.get({ sessionID })) as SessionInfo
+          const observed = info?.location
+          // Unknown location (older host, bare test context): keep the old
+          // behaviour instead of silently disabling the plugin. Not cached.
+          if (!observed || typeof observed.directory !== "string") return true
+          const owned = locationMatches(observed)
+          ownershipCache.set(sessionID, { at: Date.now(), owned })
+          return owned
+        } catch {
+          return false
+        } finally {
+          ownershipInFlight.delete(sessionID)
+        }
+      })()
+      ownershipInFlight.set(sessionID, resolution)
+      return resolution
+    }
+
+    /**
+     * Cross-instance idempotency for group-complete notifications. The
+     * in-memory `notified` flag only covers one plugin instance: reloads and
+     * leaked generations of the same location keep their own flags, so a single
+     * completion could be delivered many times — and every delivery wakes the
+     * parent agent and costs a whole model turn. The claim record lives in
+     * shared storage: whoever wrote it last and still sees its own id after a
+     * short grace period is the only sender.
+     */
+    const claimGroupNotification = async (
+      parentID: string,
+      group: string,
+      signature: string,
+    ): Promise<boolean> => {
+      const key = `${NOTIFY_KEY_PREFIX}${parentID}.${group}`
+      try {
+        const prev = (await ctx.storage.get(key)) as
+          | { id?: string; at?: number; sig?: string; v?: number }
+          | undefined
+        if (prev) {
+          if (prev.v === 3) {
+            // This exact completion round is already on record (possibly
+            // written by a previous load of this location): stay silent.
+            if (prev.sig === signature) return false
+          } else {
+            // Claim written by an older generation (<= 1.2.1 carried status and
+            // updatedAt in the signature, and even the first iteration of the
+            // new scheme did not sort members). Those change constantly, so
+            // re-computing them would make every historical group look
+            // un-announced and wake its parent session for nothing. Adopt the
+            // old claim for the current round and switch it to the new scheme.
+            await ctx.storage.set(key, { ...prev, v: 3, sig: signature })
+            return false
+          }
+        }
+      } catch {
+        // Unreadable storage: fall through to the claim below.
+      }
+      return claimOnce(key, NOTIFY_CLAIM_MS, NOTIFY_CLAIM_WAIT_MS, { sig: signature, v: 3 })
+    }
     let persistChain = Promise.resolve()
-    const persistRegistry = () => {
-      persistChain = persistChain
+    const agentKey = (id: string): string => `${AGENT_KEY_PREFIX}${id}`
+    const cloneJson = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
+    const asStorageJson = <T extends object>(value: T): Parameters<typeof ctx.storage.set>[1] => {
+      const record = cloneJson(value) as Record<string, unknown>
+      for (const key of Object.keys(record)) {
+        if (record[key] === undefined) delete record[key]
+      }
+      return record as Parameters<typeof ctx.storage.set>[1]
+    }
+
+    /**
+     * Queue one storage write behind earlier writes. The payload is snapshotted
+     * now: a write queued before cleanup/dispose must persist the pre-cleanup
+     * state, never an emptied in-memory map.
+     */
+    const queuePersistedWrite = (work: () => Promise<void>): Promise<void> => {
+      const run = persistChain
         .then(async () => {
-          await ctx.storage.set(REGISTRY_KEY, {
-            // Storage accepts JSON only; strip optional undefined fields from
-            // MeshAgent before persisting the registry.
-            agents: JSON.parse(JSON.stringify([...agents.values()])),
-            peerAllowed: [...peerAllowed.entries()].map(([root, groups]) => [root, [...groups]]),
-            initialPrompts: [...initialPrompts.entries()],
-            groupNotified: [...groups.entries()].map(([parent, gmap]) => [
-              parent,
-              [...gmap.entries()].map(([group, st]) => [group, st.notified]),
-            ]),
-            timers: [...timers.values()].map(
-              (t): PersistedTimer => ({ id: t.id, sessionID: t.sessionID, message: t.message, fireAt: t.fireAt }),
-            ),
-          })
+          if (disposed) return
+          await work()
         })
         .catch((e) => logWarn("failed to persist mesh registry", e))
+      persistChain = run
+      return run
+    }
+
+    const persistAgentRecord = (entry: MeshAgent): Promise<void> => {
+      const record = asStorageJson({ ...entry, initialPrompt: initialPrompts.get(entry.id) })
+      return queuePersistedWrite(async () => {
+        await ctx.storage.set(agentKey(entry.id), record)
+      })
+    }
+
+    const removeAgentRecord = (id: string): Promise<void> =>
+      queuePersistedWrite(async () => {
+        await ctx.storage.remove(agentKey(id))
+      })
+
+    const timerKey = (id: string): string => `${TIMER_KEY_PREFIX}${id}`
+    const timerFireKey = (id: string): string => `${TIMER_FIRE_KEY_PREFIX}${id}`
+    const peerKey = (root: string): string => `${PEER_KEY_PREFIX}${root}`
+    const timerRecord = (t: {
+      id: string
+      sessionID: string
+      message: string
+      fireAt: number
+    }): PersistedTimer => ({ id: t.id, sessionID: t.sessionID, message: t.message, fireAt: t.fireAt })
+
+    const persistTimerRecord = (t: PersistedTimer): Promise<void> =>
+      queuePersistedWrite(async () => {
+        await ctx.storage.set(timerKey(t.id), asStorageJson(timerRecord(t)))
+      })
+
+    const removeTimerRecord = (id: string): Promise<void> =>
+      queuePersistedWrite(async () => {
+        await ctx.storage.remove(timerKey(id))
+      })
+
+    const persistPeer = (root: string, allowed: Set<string> | undefined): Promise<void> =>
+      queuePersistedWrite(async () => {
+        if (!allowed || allowed.size === 0) {
+          await ctx.storage.remove(peerKey(root))
+          return
+        }
+        await ctx.storage.set(peerKey(root), { groups: [...allowed] })
+      })
+
+    /**
+     * A tiny cross-instance mutex: write a claim, wait, then confirm we are the
+     * last writer. Every side effect that N live instances could all attempt
+     * (notify, fire a timer, re-drive an agent) goes through one of these,
+     * because a plugin reload leaves older generations running and each one
+     * would otherwise produce its own copy of the effect.
+     */
+    const claimOnce = async (
+      key: string,
+      windowMs: number,
+      graceMs: number,
+      extra?: Record<string, unknown>,
+    ): Promise<boolean> => {
+      const id = `${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}`
+      try {
+        const prev = (await ctx.storage.get(key)) as { id?: string; at?: number } | undefined
+        if (prev && typeof prev.at === "number" && Date.now() - prev.at < windowMs) return false
+        await ctx.storage.set(key, { id, at: Date.now(), gen: instanceGen, ...extra })
+      } catch {
+        // Storage unavailable: staying silent is worse than a rare duplicate.
+        return true
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, graceMs)
+        const maybeUnref = timer as unknown as { unref?: () => void }
+        if (typeof maybeUnref.unref === "function") maybeUnref.unref()
+      })
+      if (disposed) return false
+      try {
+        const now = (await ctx.storage.get(key)) as { id?: string } | undefined
+        return now?.id === id
+      } catch {
+        return true
+      }
+    }
+
+    // ── Leadership (per location, generation-aware) ────────────────────────
+
+    /**
+     * Exactly one instance per location drives work that must not be repeated:
+     * post-restart reconciliation and the re-delivery of missed notifications.
+     * A newer generation (plugin reload) takes over immediately; an older leader
+     * that stops heartbeating is replaced after LEADER_STALE_MS. Storage is
+     * shared across instances, so it is the coordination point.
+     */
+    const refreshLeadership = async (): Promise<boolean> => {
+      if (disposed) return false
+      const locationDir = ctx.location?.directory ?? "?"
+      const key = LEADER_KEY_PREFIX + locationDir.replace(/[^a-z0-9]/gi, "_")
+      try {
+        const raw = (await ctx.storage.get(key)) as { id?: string; gen?: number; at?: number } | undefined
+        const cur =
+          raw && typeof raw.gen === "number" && typeof raw.at === "number"
+            ? (raw as { id: string; gen: number; at: number })
+            : undefined
+        const claim = { id: instanceId, gen: instanceGen, at: Date.now() }
+        if (!cur || cur.id === instanceId) {
+          await ctx.storage.set(key, claim)
+          isLeader = true
+        } else if (Date.now() - cur.at > LEADER_STALE_MS || cur.gen < instanceGen) {
+          await ctx.storage.set(key, claim)
+          isLeader = true
+        } else {
+          isLeader = false
+        }
+      } catch (e) {
+        // Without storage we cannot coordinate; assume leadership so a broken
+        // storage layer does not deadlock recovery entirely.
+        isLeader = true
+        logWarn("leadership refresh failed", e)
+      }
+      if (isLeader && !leaderLogged) {
+        leaderLogged = true
+        log(`leader for ${locationDir} (${instanceId})`)
+      }
+      return isLeader
+    }
+
+    const armLeadership = () => {
+      void refreshLeadership()
+      const tick = () => {
+        if (disposed) return
+        void refreshLeadership()
+        leaderTimer = setTimeout(tick, LEADER_HEARTBEAT_MS)
+        const maybeUnref = leaderTimer as unknown as { unref?: () => void }
+        if (typeof maybeUnref.unref === "function") maybeUnref.unref()
+      }
+      leaderTimer = setTimeout(tick, LEADER_HEARTBEAT_MS)
+      const maybeUnref = leaderTimer as unknown as { unref?: () => void }
+      if (typeof maybeUnref.unref === "function") maybeUnref.unref()
     }
 
     // ── Timer helpers (persisted + re-armed across restarts) ───────────────
@@ -334,15 +622,22 @@ export default {
       const state = timers.get(id)
       if (!state) return
       timers.delete(id)
-      persistRegistry()
-      const text = [
-        "<mesh-notification>",
-        "<type>timer</type>",
-        `<timer-id>${id}</timer-id>`,
-        `<message>${state.message}</message>`,
-        "</mesh-notification>",
-      ].join("\n")
-      void notifySession(state.sessionID, text)
+      clearTimeout(state.timer)
+      void (async () => {
+        // Every live instance armed the same timer from storage; the claim
+        // decides which one actually announces it.
+        if (!(await claimOnce(timerFireKey(id), TIMER_FIRE_CLAIM_MS, 250))) return
+        await removeTimerRecord(id)
+        if (disposed) return
+        const text = [
+          "<mesh-notification>",
+          "<type>timer</type>",
+          `<timer-id>${id}</timer-id>`,
+          `<message>${state.message}</message>`,
+          "</mesh-notification>",
+        ].join("\n")
+        await notifySession(state.sessionID, text)
+      })()
     }
 
     const onTimerWake = (id: string) => {
@@ -368,21 +663,29 @@ export default {
 
     // ── Mesh helpers ──────────────────────────────────────────────────────
 
+    const isTerminal = (entry: MeshAgent): boolean =>
+      entry.status === "idle" ||
+      entry.status === "error" ||
+      entry.status === "interrupted" ||
+      entry.status === "stopped"
+
     const resolveAgent = (idOrName: string): MeshAgent | undefined => {
       const sid = byName.get(idOrName) ?? idOrName
       return agents.get(sid)
     }
 
-    /** Root of the mesh a session belongs to (walks up tracked parents). */
-    const meshRoot = (sessionID: string): string => {
-      let cur = sessionID
-      let entry = agents.get(cur)
-      let guard = 0
-      while (entry && guard++ < 64) {
-        cur = entry.parentID
-        entry = agents.get(cur)
-      }
-      return cur
+    /**
+     * Adopt a persisted cross-instance record into this instance so tools can
+     * message, read, interrupt, or stop it even when another instance spawned
+     * it. Live entries always win.
+     */
+    const resolveLiveAgent = async (idOrName: string): Promise<MeshAgent | undefined> => {
+      const live = resolveAgent(idOrName)
+      if (live) return live
+      const pool = await readMergedMeshPool()
+      const stored = pool.find((entry) => entry.id === idOrName || entry.name === idOrName)
+      if (!stored) return undefined
+      return adoptPersistedAgent(stored)
     }
 
     const uniqueName = (raw: string): string => {
@@ -407,150 +710,642 @@ export default {
       return g
     }
 
+
+    const isRecord = (value: unknown): value is Record<string, unknown> =>
+      Boolean(value) && typeof value === "object" && !Array.isArray(value)
+
+    const asString = (value: unknown): string | undefined =>
+      typeof value === "string" && value ? value : undefined
+
+    const isMeshAgentStatus = (value: unknown): value is MeshAgentStatus =>
+      value === "starting" ||
+      value === "busy" ||
+      value === "idle" ||
+      value === "retry" ||
+      value === "error" ||
+      value === "interrupted" ||
+      value === "stopped"
+
+    const agentKeySuffix = (key: unknown): string | undefined => {
+      if (typeof key !== "string") return undefined
+      // Storage backends may return either the plugin-relative key
+      // ("mesh.agent.v2.<id>") or the fully namespaced key. Accept both and
+      // use the part after the final agent prefix.
+      const index = key.lastIndexOf(AGENT_KEY_PREFIX)
+      if (index < 0) return undefined
+      const suffix = key.slice(index + AGENT_KEY_PREFIX.length)
+      return suffix ? suffix : undefined
+    }
+
+    const normalizePersistedAgent = (value: unknown): MeshAgent | undefined => {
+      if (!isRecord(value)) return undefined
+      const id = asString(value.id)
+      const name = asString(value.name)
+      const parentID = asString(value.parentID)
+      const group = asString(value.group)
+      const title = asString(value.title)
+      const agent = asString(value.agent)
+      const model = asString(value.model)
+      const initialPrompt = persistedInitialPrompt(value)
+      const modelRef = isRecord(value.modelRef)
+        ? {
+            providerID: asString(value.modelRef.providerID) ?? "",
+            id: asString(value.modelRef.id) ?? "",
+            ...(typeof value.modelRef.variant === "string" && value.modelRef.variant
+              ? { variant: value.modelRef.variant }
+              : {}),
+          }
+        : undefined
+      const status = asString(value.status)
+      if (
+        !id ||
+        !name ||
+        !parentID ||
+        !group ||
+        !title ||
+        !agent ||
+        !model ||
+        !modelRef?.providerID ||
+        !modelRef.id ||
+        !isMeshAgentStatus(status)
+      ) {
+        return undefined
+      }
+      const variant = typeof value.variant === "string" && value.variant ? value.variant : undefined
+      const error = typeof value.error === "string" && value.error ? value.error : undefined
+      const retry = isRecord(value.retry) &&
+        (typeof value.retry.attempt === "number" || typeof value.retry.message === "string")
+        ? {
+            attempt: Number((value.retry as { attempt?: unknown }).attempt ?? 0) || 0,
+            message: String((value.retry as { message?: unknown }).message ?? ""),
+          }
+        : undefined
+      return {
+        id,
+        name,
+        group,
+        title,
+        agent,
+        model,
+        modelRef,
+        variant,
+        parentID,
+        status,
+        error,
+        retry,
+        turns: Number((value as { turns?: unknown }).turns ?? 0) || 0,
+        failures: Number((value as { failures?: unknown }).failures ?? 0) || 0,
+        createdAt: Number((value as { createdAt?: unknown }).createdAt ?? 0) || 0,
+        updatedAt: Number((value as { updatedAt?: unknown }).updatedAt ?? 0) || Date.now(),
+        cost: Number((value as { cost?: unknown }).cost ?? 0) || 0,
+        ...(initialPrompt ? { initialPrompt } : {}),
+      }
+    }
+
+    const persistedInitialPrompt = (value: unknown): string | undefined => {
+      if (!isRecord(value)) return undefined
+      const prompt = value.initialPrompt
+      return typeof prompt === "string" && prompt ? prompt : undefined
+    }
+
+    const readPersistedAgents = async (): Promise<MeshAgent[]> => {
+      const found = new Map<string, MeshAgent>()
+      try {
+        let after: string | undefined
+        for (let page = 0; page < MAX_SCAN_PAGES; page += 1) {
+          const result = (await ctx.storage.scan(
+            after === undefined
+              ? { prefix: AGENT_KEY_PREFIX, limit: MAX_SCAN_LIMIT }
+              : { prefix: AGENT_KEY_PREFIX, after, limit: MAX_SCAN_LIMIT },
+          )) as { entries?: ReadonlyArray<{ key?: unknown; value?: unknown }>; next?: unknown }
+          for (const entry of result.entries ?? []) {
+            if (agentKeySuffix(entry?.key) === undefined) continue
+            const normalized = normalizePersistedAgent(entry.value)
+            if (normalized) found.set(normalized.id, normalized)
+          }
+          const next = typeof result.next === "string" && result.next ? result.next : undefined
+          if (!next) break
+          after = next
+        }
+        if (found.size > 0) return [...found.values()]
+      } catch (e) {
+        logWarn("failed to scan persisted mesh agents", e)
+      }
+
+      // One-time fallback for registries written by the pre-1.2 monolithic key.
+      try {
+        const raw = (await ctx.storage.get(LEGACY_REGISTRY_KEY)) as { agents?: unknown } | undefined
+        const legacy = Array.isArray((raw as { agents?: unknown } | undefined)?.agents)
+          ? ((raw as { agents?: unknown[] }).agents as unknown[])
+          : []
+        for (const item of legacy) {
+          const normalized = normalizePersistedAgent(item)
+          if (normalized) found.set(normalized.id, normalized)
+        }
+      } catch (e) {
+        logWarn("failed to read legacy mesh registry", e)
+      }
+      return [...found.values()]
+    }
+
+    const readPersistedAgent = async (id: string): Promise<MeshAgent | undefined> => {
+      try {
+        const record = (await ctx.storage.get(agentKey(id))) as unknown
+        return normalizePersistedAgent(record)
+      } catch (e) {
+        logWarn(`failed to read persisted mesh agent ${id}`, e)
+        return undefined
+      }
+    }
+
+    const rememberSessionParent = (id: string, parent: string | null): void => {
+      if (parent) sessionParents.set(id, parent)
+      else sessionParents.set(id, null)
+    }
+
+    const getSessionParent = async (sessionID: string): Promise<string | null> => {
+      if (sessionParents.has(sessionID)) return sessionParents.get(sessionID) ?? null
+      try {
+        const info = (await ctx.session.get({ sessionID })) as SessionInfo
+        const parent = info?.parentID ?? null
+        rememberSessionParent(sessionID, parent)
+        return parent
+      } catch {
+        return null
+      }
+    }
+
     /**
-     * Snapshot of the persisted registry. The server runs one plugin instance
-     * per location; the RPC surface may be served by an instance whose
-     * in-memory maps never saw the agents another instance spawned. The
-     * persisted registry is the shared source of truth for cross-instance
-     * reads.
+     * Resolve the true mesh root through the OpenCode session tree, not only
+     * through tracked mesh agents. Intermediate native sessions (for example a
+     * goal-plugin verification child) no longer split one mesh into fragments.
      */
-    const readPersistedRegistry = async (): Promise<{
-      agents: MeshAgent[]
-      peerAllowed: Array<[string, string[]]>
-    }> => {
-      try {
-        const raw = (await ctx.storage.get(REGISTRY_KEY)) as {
-          agents?: MeshAgent[]
-          peerAllowed?: Array<[string, string[]]>
-        } | undefined
-        return {
-          agents: (raw?.agents ?? []).filter(
-            (a): a is MeshAgent => Boolean(a && a.id && a.name && a.parentID),
-          ),
-          peerAllowed: raw?.peerAllowed ?? [],
-        }
-      } catch (e) {
-        logWarn("failed to read persisted mesh registry", e)
-        return { agents: [], peerAllowed: [] }
-      }
-    }
-
-    /** Read-modify-write one agent entry in the persisted registry. */
-    const patchPersistedAgent = async (patched: MeshAgent): Promise<void> => {
-      try {
-        const raw = (await ctx.storage.get(REGISTRY_KEY)) as Record<string, unknown> | undefined
-        const list = ((raw?.agents ?? []) as MeshAgent[]).slice()
-        const idx = list.findIndex((a) => a?.id === patched.id)
-        if (idx < 0) return
-        list[idx] = JSON.parse(JSON.stringify(patched)) as MeshAgent
-        await ctx.storage.set(REGISTRY_KEY, { ...raw, agents: list })
-      } catch (e) {
-        logWarn("failed to patch persisted mesh agent", e)
-      }
-    }
-
-    /** Root of the mesh a session belongs to, resolved over an agent pool. */
-    const rootOfPool = (pool: MeshAgent[]) => {
-      const byId = new Map(pool.map((a) => [a.id, a]))
-      return (sessionID: string): string => {
-        let cur = sessionID
-        let entry = byId.get(cur)
-        let guard = 0
-        while (entry && guard++ < 64) {
+    const resolveSessionRoot = async (
+      sessionID: string,
+      pool: Map<string, MeshAgent> = agents,
+    ): Promise<string> => {
+      let cur = sessionID
+      const seen = new Set<string>()
+      let guard = 0
+      while (guard++ < 64) {
+        if (seen.has(cur)) break
+        seen.add(cur)
+        const entry = pool.get(cur)
+        if (entry?.parentID) {
+          rememberSessionParent(cur, entry.parentID)
           cur = entry.parentID
-          entry = byId.get(cur)
+          continue
         }
-        return cur
+        const parent = await getSessionParent(cur)
+        if (!parent) break
+        cur = parent
+      }
+      return cur
+    }
+
+    /** Live entries win ties; storage wins when its record is newer. */
+    const readMergedMeshPool = async (): Promise<MeshAgent[]> => {
+      const persisted = await readPersistedAgents()
+      const merged = new Map<string, MeshAgent>()
+      for (const entry of persisted) merged.set(entry.id, entry)
+      for (const [id, entry] of agents) {
+        const stored = merged.get(id)
+        if (!stored || entry.updatedAt >= stored.updatedAt) merged.set(id, entry)
+      }
+      return [...merged.values()]
+    }
+
+    const readPeerRecords = async (): Promise<Map<string, Set<string>>> => {
+      const found = new Map<string, Set<string>>()
+      try {
+        let after: string | undefined
+        for (let page = 0; page < MAX_SCAN_PAGES; page += 1) {
+          const result = (await ctx.storage.scan(
+            after === undefined
+              ? { prefix: PEER_KEY_PREFIX, limit: MAX_SCAN_LIMIT }
+              : { prefix: PEER_KEY_PREFIX, after, limit: MAX_SCAN_LIMIT },
+          )) as { entries?: ReadonlyArray<{ key?: unknown; value?: unknown }>; next?: unknown }
+          for (const entry of result.entries ?? []) {
+            const key = typeof entry?.key === "string" ? entry.key : ""
+            const index = key.lastIndexOf(PEER_KEY_PREFIX)
+            if (index < 0) continue
+            const root = key.slice(index + PEER_KEY_PREFIX.length)
+            const value = entry?.value as { groups?: unknown } | undefined
+            const groups = Array.isArray(value?.groups)
+              ? value.groups.filter((group): group is string => typeof group === "string")
+              : []
+            if (root && groups.length > 0) found.set(root, new Set(groups))
+          }
+          const next = typeof result.next === "string" && result.next ? result.next : undefined
+          if (!next) break
+          after = next
+        }
+      } catch (e) {
+        logWarn("failed to scan the peer allowlist", e)
+      }
+      return found
+    }
+
+    const readTimerRecords = async (): Promise<PersistedTimer[]> => {
+      const found: PersistedTimer[] = []
+      try {
+        let after: string | undefined
+        for (let page = 0; page < MAX_SCAN_PAGES; page += 1) {
+          const result = (await ctx.storage.scan(
+            after === undefined
+              ? { prefix: TIMER_KEY_PREFIX, limit: MAX_SCAN_LIMIT }
+              : { prefix: TIMER_KEY_PREFIX, after, limit: MAX_SCAN_LIMIT },
+          )) as { entries?: ReadonlyArray<{ key?: unknown; value?: unknown }>; next?: unknown }
+          for (const entry of result.entries ?? []) {
+            const value = entry?.value as Partial<PersistedTimer> | undefined
+            if (!value || typeof value.id !== "string") continue
+            if (typeof value.sessionID !== "string" || typeof value.message !== "string") continue
+            if (!Number.isFinite(value.fireAt)) continue
+            found.push({
+              id: value.id,
+              sessionID: value.sessionID,
+              message: value.message,
+              fireAt: Number(value.fireAt),
+            })
+          }
+          const next = typeof result.next === "string" && result.next ? result.next : undefined
+          if (!next) break
+          after = next
+        }
+      } catch (e) {
+        logWarn("failed to scan persisted timers", e)
+      }
+      return found
+    }
+
+    const mergedPeerAllowed = async (): Promise<Map<string, Set<string>>> => {
+      const merged = await readPeerRecords()
+      for (const [root, allowed] of peerAllowed) {
+        if (allowed.size > 0) merged.set(root, new Set(allowed))
+        else merged.delete(root)
+      }
+      return merged
+    }
+
+    const completionSignature = (group: string, members: MeshAgent[]): string =>
+      `${group}|${[...members]
+        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        .map((member) => `${member.id}:${member.turns}`)
+        .join("|")}`
+
+    const adoptPersistedAgent = (entry: MeshAgent): MeshAgent => {
+      agents.set(entry.id, entry)
+      const mappedId = byName.get(entry.name)
+      if (mappedId === undefined || mappedId === entry.id || !agents.has(mappedId)) {
+        byName.set(entry.name, entry.id)
+      }
+      groupOf(entry).members.add(entry.id)
+      rememberSessionParent(entry.id, entry.parentID)
+      const prompt = initialPrompts.get(entry.id) ?? entry.initialPrompt
+      if (prompt && !isTerminal(entry)) {
+        initialPrompts.set(entry.id, prompt)
+        entry.initialPrompt = prompt
+      } else {
+        initialPrompts.delete(entry.id)
+        entry.initialPrompt = undefined
+      }
+      return entry
+    }
+
+    const restorePersistedTimer = (t: PersistedTimer): boolean => {
+      if (!t?.id || typeof t.sessionID !== "string" || typeof t.message !== "string") return false
+      if (!Number.isFinite(t.fireAt)) return false
+      if (timers.has(t.id)) return false
+      scheduleTimer({ id: String(t.id), sessionID: t.sessionID, message: t.message, fireAt: t.fireAt }, true)
+      return true
+    }
+
+    /** One-time upgrade from the pre-1.2 monolithic storage key. Idempotent. */
+    const migrateLegacyRegistry = async (): Promise<boolean> => {
+      if (disposed) return false
+      let raw: {
+        agents?: unknown
+        peerAllowed?: unknown
+        initialPrompts?: unknown
+        groupNotified?: unknown
+        timers?: unknown
+      } | undefined
+      try {
+        raw = (await ctx.storage.get(LEGACY_REGISTRY_KEY)) as typeof raw
+      } catch (e) {
+        logWarn("failed to read legacy mesh registry", e)
+        return false
+      }
+      if (!raw) return false
+      const legacyAgents = Array.isArray(raw.agents) ? raw.agents : []
+      const legacyPrompts = Array.isArray(raw.initialPrompts) ? raw.initialPrompts : []
+      const hasMeta =
+        Array.isArray(raw.peerAllowed) || Array.isArray(raw.groupNotified) || Array.isArray(raw.timers)
+      if (legacyAgents.length === 0 && legacyPrompts.length === 0 && !hasMeta) return false
+      if (disposed) return false
+
+      const promptById = new Map<string, string>()
+      for (const item of legacyPrompts) {
+        if (Array.isArray(item) && typeof item[0] === "string" && typeof item[1] === "string" && item[1]) {
+          promptById.set(item[0], item[1])
+        }
+      }
+      for (const item of legacyAgents) {
+        const entry = normalizePersistedAgent(item)
+        if (!entry) continue
+        entry.initialPrompt = promptById.get(entry.id) ?? entry.initialPrompt
+        adoptPersistedAgent(entry)
+      }
+      // Agents from the v1 blob are now in per-agent keys; the remaining
+      // metadata (peer allowlist, timers, group-notified) is migrated below,
+      // once the `agents`/`groups` patch is in place.
+      try {
+        await Promise.all(
+          [...agents.values()].map((entry) => ctx.storage.set(agentKey(entry.id), asStorageJson(entry))),
+        )
+      } catch (e) {
+        logWarn("failed to migrate legacy mesh agents", e)
+        return false
+      }
+      if (agents.size > 0) log(`migrated ${agents.size} mesh agent(s) to per-agent storage`)
+      return true
+    }
+
+    /**
+     * Move legacy metadata (either the v1 blob or the <= 1.2.1 `mesh.meta.v2`
+     * blob) into one storage key per entity, then drop the blobs. The blobs
+     * were shared by every instance of the location: one instance that did not
+     * know a group could wipe its `notified` flag, one that did not know a
+     * timer could wipe the timer, and every write raced every other write.
+     * Runs after the agent registry is adopted, because the group-notified
+     * seeds are keyed by the completion signature of the restored members.
+     */
+    /**
+     * Claims written before the round-based signature are keyed by a signature
+     * that is impossible to recompute (it carried `updatedAt`). Rather than
+     * guess, freeze the *current* state of every finished group as "already
+     * announced": adopting lazily at check time would swallow the next real
+     * completion of that group. Groups with a member that is not terminal are
+     * not frozen (their next completion must still fire), and neither are
+     * groups whose members are gone.
+     */
+    const adoptLegacyClaims = async (): Promise<void> => {
+      if (disposed) return
+      let after: string | undefined
+      let adopted = 0
+      let dropped = 0
+      try {
+        for (let page = 0; page < MAX_SCAN_PAGES; page += 1) {
+          const result = (await ctx.storage.scan(
+            after === undefined
+              ? { prefix: NOTIFY_KEY_PREFIX, limit: MAX_SCAN_LIMIT }
+              : { prefix: NOTIFY_KEY_PREFIX, after, limit: MAX_SCAN_LIMIT },
+          )) as { entries?: ReadonlyArray<{ key?: unknown; value?: unknown }>; next?: unknown }
+          for (const entry of result.entries ?? []) {
+            const fullKey = typeof entry?.key === "string" ? entry.key : ""
+            const value = entry?.value as { sig?: unknown; v?: unknown } | undefined
+            if (!fullKey || value?.v === 3) continue
+            const index = fullKey.lastIndexOf(NOTIFY_KEY_PREFIX)
+            if (index < 0) continue
+            const rest = fullKey.slice(index + NOTIFY_KEY_PREFIX.length)
+            const dot = rest.indexOf(".")
+            if (dot <= 0 || dot === rest.length - 1) continue
+            const parentID = rest.slice(0, dot)
+            const group = rest.slice(dot + 1)
+            const g = groups.get(parentID)?.get(group)
+            const members = g
+              ? [...g.members].map((id) => agents.get(id)).filter((m): m is MeshAgent => Boolean(m))
+              : []
+            if (members.length === 0 || !members.every(isTerminal)) {
+              // Unknown or still running: drop the stale claim so the next
+              // completion of this group is announced normally.
+              await ctx.storage.remove(fullKey)
+              dropped += 1
+              continue
+            }
+            await ctx.storage.set(fullKey, {
+              id: "legacy",
+              at: 0,
+              gen: instanceGen,
+              sig: completionSignature(group, members),
+              v: 3,
+            })
+            adopted += 1
+          }
+          const next = typeof result.next === "string" && result.next ? result.next : undefined
+          if (!next) break
+          after = next
+        }
+      } catch (e) {
+        logWarn("failed to adopt legacy notification claims", e)
+      }
+      if (adopted > 0 || dropped > 0) log(`notification claims: ${adopted} adopted, ${dropped} dropped`)
+    }
+
+    const migrateLegacyStorage = async (): Promise<void> => {
+      if (disposed) return
+      const blobs: Array<{ key: string; raw: Record<string, unknown> }> = []
+      for (const key of [LEGACY_REGISTRY_KEY, LEGACY_META_KEY]) {
+        try {
+          const raw = (await ctx.storage.get(key)) as Record<string, unknown> | undefined
+          if (raw && typeof raw === "object") blobs.push({ key, raw })
+        } catch (e) {
+          logWarn(`failed to read legacy storage ${key}`, e)
+        }
+      }
+      if (blobs.length === 0) return
+
+      const peerRecords = await readPeerRecords()
+      const timerRecords = new Map((await readTimerRecords()).map((t) => [t.id, t]))
+      let timersMigrated = 0
+      let peersMigrated = 0
+      let groupsMigrated = 0
+
+      for (const { raw } of blobs) {
+        if (Array.isArray(raw.peerAllowed)) {
+          for (const item of raw.peerAllowed) {
+            if (!Array.isArray(item) || typeof item[0] !== "string" || !Array.isArray(item[1])) continue
+            const root = item[0]
+            if (peerRecords.has(root)) continue
+            const groups = item[1].filter((group): group is string => typeof group === "string")
+            if (groups.length === 0) continue
+            peerRecords.set(root, new Set(groups))
+            peerAllowed.set(root, new Set(groups))
+            await persistPeer(root, new Set(groups))
+            peersMigrated += 1
+          }
+        }
+        if (Array.isArray(raw.timers)) {
+          for (const item of raw.timers) {
+            const timer = item as PersistedTimer
+            if (!timer || typeof timer.id !== "string" || timerRecords.has(timer.id)) continue
+            if (typeof timer.sessionID !== "string" || typeof timer.message !== "string") continue
+            if (!Number.isFinite(timer.fireAt)) continue
+            timerRecords.set(timer.id, timer)
+            await persistTimerRecord(timerRecord(timer))
+            if (restorePersistedTimer(timer)) timersMigrated += 1
+          }
+        }
+        if (Array.isArray(raw.groupNotified)) {
+          for (const item of raw.groupNotified) {
+            if (!Array.isArray(item) || typeof item[0] !== "string" || !Array.isArray(item[1])) continue
+            const parentID = item[0]
+            const gmap = groups.get(parentID)
+            if (!gmap) continue
+            for (const state of item[1]) {
+              if (!Array.isArray(state) || typeof state[0] !== "string") continue
+              const group = state[0]
+              const wasNotified = state[1] === true
+              const g = gmap.get(group)
+              if (!g) continue
+              if (wasNotified) {
+                // Seed the per-group claim with the current completion
+                // signature so the upgrade does not re-announce old groups and
+                // wake their parent sessions for nothing.
+                const members = [...g.members]
+                  .map((id) => agents.get(id))
+                  .filter((m): m is MeshAgent => Boolean(m))
+                if (members.length > 0) {
+                  const key = `${NOTIFY_KEY_PREFIX}${parentID}.${group}`
+                  try {
+                    const prev = (await ctx.storage.get(key)) as { sig?: string } | undefined
+                    if (!prev?.sig) {
+                      await ctx.storage.set(key, {
+                        id: "legacy",
+                        at: 0,
+                        sig: completionSignature(group, members),
+                      })
+                      groupsMigrated += 1
+                    }
+                  } catch (e) {
+                    logWarn(`failed to seed group notification state for ${group}`, e)
+                  }
+                }
+              }
+              g.notified = wasNotified
+            }
+          }
+        }
+      }
+
+      for (const { key } of blobs) {
+        try {
+          await ctx.storage.remove(key)
+        } catch (e) {
+          logWarn(`failed to remove legacy storage ${key}`, e)
+        }
+      }
+      if (peersMigrated + timersMigrated + groupsMigrated > 0) {
+        log(
+          `migrated legacy storage: ${peersMigrated} peer allowlist(s), ${timersMigrated} timer(s), ${groupsMigrated} group state(s)`,
+        )
       }
     }
 
     const restoreRegistry = async () => {
       try {
-        const raw = (await ctx.storage.get(REGISTRY_KEY)) as {
-          agents?: MeshAgent[]
-          peerAllowed?: Array<[string, string[]]>
-          initialPrompts?: Array<[string, string]>
-          groupNotified?: Array<[string, Array<[string, boolean]>]>
-          timers?: PersistedTimer[]
-        } | undefined
-        for (const entry of raw?.agents ?? []) {
-          if (!entry?.id || !entry.name || !entry.parentID) continue
-          agents.set(entry.id, entry)
-          byName.set(entry.name, entry.id)
-          groupOf(entry).members.add(entry.id)
-        }
-        // Restore per-group notified flags so already-delivered
-        // group-complete notifications are not re-sent after a restart.
-        for (const [parent, states] of raw?.groupNotified ?? []) {
-          const gmap = groups.get(parent)
-          if (!gmap) continue
-          for (const [group, notified] of states ?? []) {
-            const st = gmap.get(group)
-            if (st) st.notified = notified === true
-          }
-        }
-        for (const [root, allowed] of raw?.peerAllowed ?? []) {
-          peerAllowed.set(root, new Set(allowed))
-        }
-        initialPrompts.clear()
-        for (const [id, saved] of raw?.initialPrompts ?? []) {
-          if (typeof id === "string" && typeof saved === "string" && saved) initialPrompts.set(id, saved)
-        }
+        const migrated = await migrateLegacyRegistry()
+        if (disposed) return
+        const pool = await readMergedMeshPool()
+        if (disposed) return
+        for (const entry of pool) adoptPersistedAgent(entry)
+        await migrateLegacyStorage()
+        if (disposed) return
+        await adoptLegacyClaims()
+        if (disposed) return
+
+        for (const [root, allowed] of await readPeerRecords()) peerAllowed.set(root, allowed)
+
         let restoredTimers = 0
-        for (const t of raw?.timers ?? []) {
-          if (!t?.id || typeof t.sessionID !== "string" || typeof t.message !== "string") continue
-          if (!Number.isFinite(t.fireAt)) continue
-          scheduleTimer({ id: String(t.id), sessionID: t.sessionID, message: t.message, fireAt: t.fireAt }, true)
-          const seq = /^timer-(\d+)$/.exec(String(t.id))
-          if (seq) timerSeq = Math.max(timerSeq, Number(seq[1]) || 0)
-          restoredTimers += 1
+        for (const timer of await readTimerRecords()) {
+          if (restorePersistedTimer(timer)) restoredTimers += 1
         }
         if (agents.size > 0) log(`restored ${agents.size} mesh agent(s) from storage`)
         if (restoredTimers > 0) log(`restored ${restoredTimers} timer(s) from storage`)
+        if (migrated) log("legacy mesh registry migrated")
+        // Drop retained first prompts for agents that are already terminal.
+        // Restart reconciliation never re-drives them, so keeping the prompt
+        // would only grow per-agent storage.
+        await Promise.all(
+          [...agents.values()]
+            .filter((entry) => isTerminal(entry) && entry.initialPrompt)
+            .map((entry) => {
+              entry.initialPrompt = undefined
+              return persistAgentRecord(entry)
+            }),
+        )
       } catch (e) {
         logWarn("failed to restore mesh registry", e)
       }
     }
 
     await restoreRegistry()
+    armLeadership()
 
     const reactivateGroup = (entry: MeshAgent) => {
       const g = groups.get(entry.parentID)?.get(entry.group)
+      // In-memory only. The durable "already announced" record lives in the
+      // per-group claim key and is keyed by completion round (`turns`), so a
+      // reload can neither lose an announcement nor repeat one.
       if (g) g.notified = false
-      // Also persists the turns increment made by sendToSubagent.
-      persistRegistry()
+      // Persist the turns increment made by sendToSubagent.
+      void persistAgentRecord(entry)
     }
 
-    const isTerminal = (entry: MeshAgent): boolean =>
-      entry.status === "idle" ||
-      entry.status === "error" ||
-      entry.status === "interrupted" ||
-      entry.status === "stopped"
-
-    const emitUpdated = (root: string, reason: string) => {
-      void rpcEvents
-        ?.emit("updated", { root, reason })
-        .catch((e: unknown) => logWarn("rpc emit failed", e))
+    const emitMeshUpdated = async (
+      sessionID: string,
+      reason: string,
+      pool: Map<string, MeshAgent> = agents,
+    ): Promise<void> => {
+      try {
+        const root = await resolveSessionRoot(sessionID, pool)
+        await rpcEvents?.emit("updated", { root, reason })
+      } catch (e) {
+        logWarn("rpc emit failed", e)
+      }
     }
 
     const notifySession = async (sessionID: string, text: string) => {
       try {
-        await ctx.session.synthetic({ sessionID, text, delivery: "queue" })
+        // Default (steering) delivery on purpose: opencode only promotes a
+        // `delivery: "queue"` inbox item when a turn ends normally, and an
+        // interrupt resumes steering input only — queued items stay parked
+        // forever. Steering input is delivered at the next step boundary, which
+        // is what "tell the agent this now" actually needs.
+        await ctx.session.synthetic({ sessionID, text })
       } catch (e) {
         logWarn(`failed to deliver notification to ${sessionID}`, e)
       }
     }
 
-    const checkGroup = (entry: MeshAgent) => {
+    const checkGroup = async (entry: MeshAgent) => {
+      if (disposed) return
       const g = groups.get(entry.parentID)?.get(entry.group)
       if (!g || g.notified) return
       const members = [...g.members]
         .map((id) => agents.get(id))
         .filter((m): m is MeshAgent => Boolean(m))
+        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
       if (members.length === 0) return
       if (!members.every(isTerminal)) return
+      // The parent session has its own plugin instance: only that one notifies.
+      if (!(await ownsSession(entry.parentID))) return
+      // Identity of *this completion round*: one send per member starts a new
+      // round, so `turns` changes exactly when a re-run happens and stays put
+      // for incidental transitions (idle -> stopped, repeated idle events,
+      // restarts). It must not include `updatedAt`/`status` churn: N live
+      // instances would then compute N different signatures for the one
+      // completion and every one of them would win its own claim.
+      const signature = completionSignature(entry.group, members)
+      if (!(await claimGroupNotification(entry.parentID, entry.group, signature))) {
+        // Either this exact completion was already announced (our claim key
+        // still carries the same signature) or another instance is announcing
+        // it right now. Either way this instance must not try again later.
+        g.notified = true
+        return
+      }
       g.notified = true
-      persistRegistry()
+      if (disposed) return
       const lines = members.map(
         (m) => `- ${m.name} (${m.id}): ${m.status}${m.error ? ` — ${trunc(m.error, 300)}` : ""}`,
       )
@@ -565,11 +1360,11 @@ export default {
         "<retrieval>Use agent_read with each agent's name to inspect its result, agent_send to follow up, or agent_stop to retire it.</retrieval>",
         "</mesh-notification>",
       ].join("\n")
-      void notifySession(entry.parentID, text)
-      emitUpdated(meshRoot(entry.id), `group-complete:${entry.group}`)
+      await notifySession(entry.parentID, text)
+      void emitMeshUpdated(entry.id, `group-complete:${entry.group}`)
     }
 
-    const setStatus = (entry: MeshAgent, status: MeshAgentStatus, error?: string) => {
+    const updateAgentStatus = (entry: MeshAgent, status: MeshAgentStatus, error?: string) => {
       entry.status = status
       entry.updatedAt = Date.now()
       if (error !== undefined) entry.error = error
@@ -577,27 +1372,36 @@ export default {
         entry.error = undefined
         entry.retry = undefined
       }
-      costCache.delete(entry.id)
-      persistRegistry()
+      if (isTerminal(entry)) {
+        initialPrompts.delete(entry.id)
+        entry.initialPrompt = undefined
+      }
     }
 
-    const removeAgent = (id: string, reason: string) => {
+    const setAgentStatus = async (entry: MeshAgent, status: MeshAgentStatus, error?: string) => {
+      updateAgentStatus(entry, status, error)
+      costCache.delete(entry.id)
+      await persistAgentRecord(entry)
+    }
+
+    const removeAgent = async (id: string, reason: string) => {
       const entry = agents.get(id)
       if (!entry) return
-      const g = groups.get(entry.parentID)?.get(entry.group)
+      const parentID = entry.parentID
+      const g = groups.get(parentID)?.get(entry.group)
       if (g) {
         g.members.delete(id)
-        if (g.members.size === 0) groups.get(entry.parentID)?.delete(entry.group)
+        if (g.members.size === 0) groups.get(parentID)?.delete(entry.group)
         else if (!g.notified) {
           const survivor = [...g.members].map((sid) => agents.get(sid)).find((m): m is MeshAgent => Boolean(m))
-          if (survivor) checkGroup(survivor)
+          if (survivor) void checkGroup(survivor)
         }
       }
       agents.delete(id)
       byName.delete(entry.name)
       initialPrompts.delete(id)
-      persistRegistry()
-      emitUpdated(meshRoot(entry.parentID), `${reason}:${entry.name}`)
+      await removeAgentRecord(id)
+      void emitMeshUpdated(parentID, `${reason}:${entry.name}`)
     }
 
     /**
@@ -608,8 +1412,14 @@ export default {
      * them busy). Runs once in the background; never throws.
      */
     const reconcileMesh = async () => {
+      if (disposed) return
+      // Only the current leader reconciles: a reload leaves the previous
+      // generation running, and if every instance re-drove every unfinished
+      // agent the agent would wake up to a pile of identical "server
+      // restarted" prompts.
+      if (!(await refreshLeadership())) return
       const snapshot = [...agents.values()]
-      if (snapshot.length === 0) return
+      if (snapshot.length === 0 || disposed) return
       let resumed = 0
       let finished = 0
       /** Token/cost footprint of a session for progress comparison. */
@@ -623,25 +1433,33 @@ export default {
       }
       /** Keep the agent busy: re-drive it so it continues from its history. */
       const redrive = async (entry: MeshAgent, text: string) => {
+        // Belt and braces under leadership: a leaked generation that still
+        // believes it leads must not produce a second prompt for the same
+        // agent. The claim is per agent and lasts for the whole recovery window.
+        if (!(await claimOnce(`${RECOVER_KEY_PREFIX}${entry.id}`, RECOVER_CLAIM_MS, 200))) {
+          log(`skip re-drive of ${entry.name}: another instance owns its recovery`)
+          return
+        }
         const r = await sendToSubagent(entry, text, "main")
         log(`re-drove ${entry.name} after restart (${r})`)
       }
       const probe = async (entry: MeshAgent) => {
-        if (isTerminal(entry)) return
+        if (disposed || isTerminal(entry)) return
+        if (!(await ownsSession(entry.parentID))) return
         let before
         try {
           before = await footprintOf(entry.id)
         } catch {
-          removeAgent(entry.id, "missing")
+          await removeAgent(entry.id, "missing")
           return
         }
         if (entry.turns === 0) {
           // Spawned but never received its first prompt: re-deliver it.
-          const original = initialPrompts.get(entry.id)
+          const original = initialPrompts.get(entry.id) ?? entry.initialPrompt
           if (!original) {
             entry.retry = undefined
-            setStatus(entry, "error", "mesh restarted before the first prompt was delivered and the prompt was not persisted; respawn this subagent")
-            checkGroup(entry)
+            await setAgentStatus(entry, "error", "mesh restarted before the first prompt was delivered and the prompt was not persisted; respawn this subagent")
+            await checkGroup(entry)
             return
           }
           await redrive(entry, original)
@@ -653,23 +1471,24 @@ export default {
           // was killed by the restart, or when a surviving run finishes.
           await ctx.session.wait({ sessionID: entry.id })
         } catch {
-          if (agents.has(entry.id)) removeAgent(entry.id, "missing")
+          if (agents.has(entry.id)) await removeAgent(entry.id, "missing")
           return
         }
+        if (disposed) return
         const current = agents.get(entry.id)
         if (!current || isTerminal(current)) return
         let after
         try {
           after = await footprintOf(current.id)
         } catch {
-          removeAgent(current.id, "missing")
+          await removeAgent(current.id, "missing")
           return
         }
         if (after.tokens !== before.tokens || after.cost !== before.cost) {
           // The run survived the restart and finished for real.
           current.retry = undefined
-          setStatus(current, "idle")
-          checkGroup(current)
+          await setAgentStatus(current, "idle")
+          await checkGroup(current)
           finished += 1
           return
         }
@@ -685,14 +1504,18 @@ export default {
         snapshot.map((entry) => probe(entry).catch((e: unknown) => logWarn(`reconcile failed for ${entry.name}`, e))),
       )
       // Re-deliver group-complete notifications missed during downtime.
-      // Groups already notified before the restart keep notified=true, so
-      // checkGroup skips them — no duplicates.
+      // Only for groups that completed recently: a completion from days ago is
+      // not a missed notification, it is ancient history, and waking its
+      // parent session would cost a whole model turn for nothing. The
+      // per-group claim key still suppresses anything already announced.
       const seen = new Set<string>()
       for (const entry of agents.values()) {
+        if (disposed) break
+        if (!Number.isFinite(entry.updatedAt) || Date.now() - entry.updatedAt > MISSED_NOTIFY_WINDOW_MS) continue
         const key = `${entry.parentID}\n${entry.group}`
         if (seen.has(key)) continue
         seen.add(key)
-        checkGroup(entry)
+        await checkGroup(entry)
       }
       if (resumed > 0 || finished > 0) log(`reconciled after restart: ${resumed} resumed, ${finished} finished`)
     }
@@ -781,34 +1604,39 @@ export default {
       return entry ? entry.name : "main"
     }
 
-    /** Send an instruction to a subagent (from any agent). Queued while busy. */
+    /** Send an instruction to a subagent (from any agent). Delivered as steering input. */
     const sendToSubagent = async (
       entry: MeshAgent,
       text: string,
       fromLabel: string,
-    ): Promise<"sent" | "queued" | "failed"> => {
+    ): Promise<"sent" | "failed"> => {
       const wasBusy = entry.status === "busy" || entry.status === "retry" || entry.status === "starting"
-      if (!wasBusy) setStatus(entry, "busy")
+      if (!wasBusy) await setAgentStatus(entry, "busy")
       entry.turns += 1
       reactivateGroup(entry)
       try {
+        // Never send `delivery: "queue"`. A queued item is promoted only when a
+        // turn finishes normally, so every interrupt (agent_interrupt, a user
+        // stop, a time-box kill) parks it permanently: opencode's interrupt
+        // resumes steering input and control items, not queued prompts. Steering
+        // input is delivered at the target's next step boundary even while it is
+        // busy, so it is both safer and faster.
         await ctx.session.prompt({
           sessionID: entry.id,
           text: meshMessage(fromLabel, entry.name, text, entry.group),
-          ...(wasBusy ? { delivery: "queue" as const } : {}),
         })
-        return wasBusy ? "queued" : "sent"
+        return "sent"
       } catch (e) {
         entry.failures += 1
-        setStatus(entry, "error", errMsg(e))
-        checkGroup(entry)
+        await setAgentStatus(entry, "error", errMsg(e))
+        await checkGroup(entry)
         return "failed"
       }
     }
 
     /** Peer messaging gate: both caller and target groups must be allowed. */
-    const peerMessagingAllowed = (caller: MeshAgent, target: MeshAgent): boolean => {
-      const allowed = peerAllowed.get(meshRoot(caller.id))
+    const peerMessagingAllowed = async (caller: MeshAgent, target: MeshAgent): Promise<boolean> => {
+      const allowed = (await mergedPeerAllowed()).get(await resolveSessionRoot(caller.id))
       if (!allowed) return false
       if (allowed.has("*")) return true
       return allowed.has(caller.group) && allowed.has(target.group)
@@ -822,9 +1650,9 @@ export default {
           logWarn(`interrupt failed for ${entry.name}`, e)
         }
       }
-      setStatus(entry, "stopped")
-      checkGroup(entry)
-      emitUpdated(meshRoot(entry.id), `stopped:${entry.name}`)
+      await setAgentStatus(entry, "stopped")
+      await checkGroup(entry)
+      void emitMeshUpdated(entry.id, `stopped:${entry.name}`)
       return `subagent "${entry.name}" stopped (session kept: ${entry.id})`
     }
 
@@ -975,14 +1803,15 @@ export default {
       agents.set(entry.id, entry)
       byName.set(name, entry.id)
       groupOf(entry).members.add(entry.id)
+      rememberSessionParent(entry.id, callerID)
       // Kept for exact re-delivery when a restart lands between spawn and
       // the first prompt (or kills any later turn).
       initialPrompts.set(entry.id, prompt)
-      persistRegistry()
-      // Announce the agent as soon as it is registered (before the initial
-      // prompt is delivered) so the sidebar picks it up immediately; the
-      // persisted registry is already written at this point.
-      emitUpdated(meshRoot(entry.id), `spawn:${name}`)
+      entry.initialPrompt = prompt
+      await persistAgentRecord(entry)
+      // The sidebar reads the per-agent record above, so announce the agent
+      // only after its storage write has completed.
+      void emitMeshUpdated(entry.id, `spawn:${name}`)
 
       const send = await sendToSubagent(entry, prompt, "main")
       if (send === "failed") {
@@ -1013,17 +1842,24 @@ export default {
       return candidate
     }
 
-    const applyStatus = (sessionID: string, status: MeshAgentStatus, error?: string, retry?: { attempt: number; message: string }) => {
+    const applyStatus = async (sessionID: string, status: MeshAgentStatus, error?: string, retry?: { attempt: number; message: string }) => {
       const entry = agents.get(sessionID)
-      if (entry) {
-        const was = entry.status
-        entry.retry = retry
-        setStatus(entry, status, error)
-        if (isTerminal(entry)) checkGroup(entry)
-        if (was !== status) emitUpdated(meshRoot(sessionID), `status:${entry.name}:${status}`)
-      } else {
+      if (!entry) {
         rootStatus.set(sessionID, status)
+        return
       }
+      // No-op guard. Every instance receives every event; without this guard
+      // each of them rewrote the same record (new `updatedAt`) on every status
+      // event, which made notification signatures unstable and cost a storage
+      // write per event per instance.
+      const sameError = (entry.error ?? undefined) === (error ?? undefined)
+      const sameRetry = JSON.stringify(entry.retry ?? null) === JSON.stringify(retry ?? null)
+      if (entry.status === status && sameError && sameRetry) return
+      const was = entry.status
+      entry.retry = retry
+      await setAgentStatus(entry, status, error)
+      if (isTerminal(entry)) await checkGroup(entry)
+      if (was !== status) void emitMeshUpdated(sessionID, `status:${entry.name}:${status}`)
     }
 
     void (async () => {
@@ -1034,14 +1870,18 @@ export default {
           const data = event.data
           const sessionID = typeof data.sessionID === "string" ? data.sessionID : undefined
           if (!sessionID) continue
+          // Events are server-wide while one instance exists per location: the
+          // owning location already handles its sessions, so driving them here
+          // too would duplicate status flips and notifications.
+          if (!(await ownsSession(sessionID))) continue
           switch (event.type) {
             case "session.status": {
               const status = data.status as Record<string, unknown> | undefined
               const st = String(status?.type ?? "")
-              if (st === "busy") applyStatus(sessionID, "busy")
-              else if (st === "idle") applyStatus(sessionID, "idle")
+              if (st === "busy") await applyStatus(sessionID, "busy")
+              else if (st === "idle") await applyStatus(sessionID, "idle")
               else if (st === "retry") {
-                applyStatus(sessionID, "retry", undefined, {
+                await applyStatus(sessionID, "retry", undefined, {
                   attempt: Number(status?.attempt ?? 0) || 0,
                   message: trunc(String(status?.message ?? ""), 200),
                 })
@@ -1049,10 +1889,10 @@ export default {
               break
             }
             case "session.execution.started":
-              applyStatus(sessionID, "busy")
+              await applyStatus(sessionID, "busy")
               break
             case "session.execution.succeeded":
-              applyStatus(sessionID, "idle")
+              await applyStatus(sessionID, "idle")
               break
             case "session.execution.failed": {
               const err = data.error
@@ -1060,24 +1900,25 @@ export default {
                 typeof err === "string"
                   ? err
                   : String((err as Record<string, unknown> | undefined)?.message ?? "") || "execution failed"
-              applyStatus(sessionID, "error", message)
+              await applyStatus(sessionID, "error", message)
               break
             }
             case "session.execution.interrupted":
-              applyStatus(sessionID, "interrupted")
+              await applyStatus(sessionID, "interrupted")
               break
             case "session.idle": {
               const entry = agents.get(sessionID)
               if (entry && !isTerminal(entry)) {
-                setStatus(entry, "idle")
-                checkGroup(entry)
+                await setAgentStatus(entry, "idle")
+                await checkGroup(entry)
               } else if (!entry) {
                 rootStatus.set(sessionID, "idle")
               }
               break
             }
             case "session.deleted":
-              if (agents.has(sessionID)) removeAgent(sessionID, "deleted")
+              ownershipCache.delete(sessionID)
+              if (agents.has(sessionID)) await removeAgent(sessionID, "deleted")
               else rootStatus.delete(sessionID)
               break
             default:
@@ -1106,50 +1947,42 @@ export default {
         list: async (input: unknown) => {
           const { sessionID } = (input ?? {}) as { sessionID?: string }
           if (!sessionID) return { root: "", agents: [], totalCost: 0, peerMessaging: [] }
-          // Read the persisted registry: this RPC may be served by a plugin
-          // instance other than the one that spawned the agents (one instance
-          // per location), and that instance's in-memory map can be stale or
-          // empty. Prefer this instance's live entry when it tracks the agent.
-          const snapshot = await readPersistedRegistry()
-          const pool: MeshAgent[] = snapshot.agents.map((a) => agents.get(a.id) ?? a)
-          const root = rootOfPool(pool)(sessionID)
+          // Per-agent storage is the cross-instance source of truth; prefer
+          // this instance's live entry when it tracks the agent.
+          const pool = await readMergedMeshPool()
+          const byId = new Map(pool.map((entry) => [entry.id, entry]))
+          const root = await resolveSessionRoot(sessionID, byId)
+          const roots = await Promise.all(
+            pool.map(async (entry) => ({ entry, root: await resolveSessionRoot(entry.id, byId) })),
+          )
           const list: MeshAgentInfo[] = []
-          for (const entry of pool) {
-            if (rootOfPool(pool)(entry.id) !== root) continue
+          for (const { entry, root: entryRoot } of roots) {
+            if (entryRoot !== root) continue
             list.push(await meshInfo(entry, pool))
           }
-          list.sort((x, y) => x.createdAt - y.createdAt)
-          const allowedEntry = snapshot.peerAllowed.find(([r]) => r === root)
+          list.sort((x, y) => y.createdAt - x.createdAt)
+          const allowed = (await mergedPeerAllowed()).get(root) ?? new Set<string>()
           return {
             root,
             agents: list,
             totalCost: list.reduce((sum, a) => sum + a.cost, 0),
-            peerMessaging: allowedEntry ? allowedEntry[1] : [],
+            peerMessaging: [...allowed],
           }
         },
         stop: async (input: unknown) => {
           const { sessionID } = (input ?? {}) as { sessionID?: string }
-          const entry = sessionID ? agents.get(sessionID) : undefined
-          if (entry) return { stopped: true, message: await stopAgent(entry) }
-          // Not tracked by this instance: interrupt the live run server-side
-          // and patch the persisted registry so every instance's view agrees.
-          if (!sessionID) return { stopped: false, message: "unknown subagent session: (none)" }
-          const snapshot = await readPersistedRegistry()
-          const persisted = snapshot.agents.find((a) => a.id === sessionID)
-          if (!persisted) return { stopped: false, message: `unknown subagent session: ${sessionID}` }
-          if (persisted.status === "busy" || persisted.status === "starting" || persisted.status === "retry") {
-            try {
-              await ctx.session.interrupt({ sessionID, resume: false })
-            } catch (e) {
-              logWarn(`interrupt failed for ${persisted.name}`, e)
-            }
+          let entry = sessionID ? agents.get(sessionID) : undefined
+          // Not tracked by this instance: adopt the persisted record so the
+          // interrupt/status update is shared by every instance's view.
+          if (!entry) {
+            if (!sessionID) return { stopped: false, message: "unknown subagent session: (none)" }
+            const persisted = await readPersistedAgent(sessionID)
+            if (!persisted) return { stopped: false, message: `unknown subagent session: ${sessionID}` }
+            adoptPersistedAgent(persisted)
+            entry = agents.get(sessionID)
+            if (!entry) return { stopped: false, message: `unknown subagent session: ${sessionID}` }
           }
-          persisted.status = "stopped"
-          persisted.retry = undefined
-          persisted.updatedAt = Date.now()
-          await patchPersistedAgent(persisted)
-          emitUpdated(rootOfPool(snapshot.agents)(persisted.id), `stopped:${persisted.name}`)
-          return { stopped: true, message: `subagent "${persisted.name}" stopped (session kept: ${sessionID})` }
+          return { stopped: true, message: await stopAgent(entry) }
         },
       })
       rpcRegistration = reg as { dispose: () => Promise<void> }
@@ -1301,8 +2134,8 @@ export default {
     await addTool({
       name: "broadcast",
       description:
-        `Send one message to every subagent of a feedback group at once.\n` +
-        `Busy subagents receive it queued after their current turn; idle ones are woken.\n` +
+        `Send a message to every subagent of a feedback group at once.\n` +
+        `Each member receives it as steering input at its next step boundary, busy or idle.\n` +
         `This re-activates the group: a new completion notification fires once all members finish again.\n` +
         `When called from a subagent, peer-messaging consent applies (see allow_peer_messaging).`,
       input: objSchema(
@@ -1320,13 +2153,22 @@ export default {
 
         const caller = agents.get(context.sessionID)
         const fromLabel = callerLabel(context.sessionID)
-        const members = [...agents.values()].filter((a) => a.group === group && a.parentID === (caller ? caller.parentID : context.sessionID))
+        const pool = await readMergedMeshPool()
+        const poolById = new Map(pool.map((candidate) => [candidate.id, candidate]))
+        const callerRoot = await resolveSessionRoot(context.sessionID, poolById)
+        const members: MeshAgent[] = []
+        for (const candidate of pool) {
+          if (candidate.group !== group) continue
+          if ((await resolveSessionRoot(candidate.id, poolById)) !== callerRoot) continue
+          if (caller && candidate.parentID !== caller.parentID && candidate.parentID !== caller.id) continue
+          members.push(adoptPersistedAgent(candidate))
+        }
         if (members.length === 0) {
-          const known = [...new Set([...agents.values()].map((a) => a.group))]
+          const known = [...new Set(pool.map((a) => a.group))]
           return `failed: no live subagents in group "${group}". Live groups: ${known.join(", ") || "(none)"}`
         }
         if (caller) {
-          const allowed = peerAllowed.get(meshRoot(caller.id))
+          const allowed = (await mergedPeerAllowed()).get(callerRoot)
           const ok = allowed?.has("*") === true || allowed?.has(group) === true
           if (!ok) {
             return (
@@ -1355,28 +2197,40 @@ export default {
         `NEVER poll this to check completion: group completion and timers wake you automatically.`,
       input: objSchema({}, []),
       async execute(_args, context) {
-        const root = meshRoot(context.sessionID)
+        const pool = await readMergedMeshPool()
+        const poolById = new Map(pool.map((entry) => [entry.id, entry]))
+        const root = await resolveSessionRoot(context.sessionID, poolById)
         const list: string[] = []
         const rootSt = rootStatus.get(root) ?? "idle"
         list.push(`- main (root: ${root}): ${rootSt}`)
-        const entries = [...agents.values()]
-          .filter((e) => meshRoot(e.id) === root)
-          .sort((x, y) => x.createdAt - y.createdAt)
+        const roots = await Promise.all(
+          pool.map(async (entry) => ({ entry, root: await resolveSessionRoot(entry.id, poolById) })),
+        )
+        const entries = roots
+          .filter(({ root: entryRoot }) => entryRoot === root)
+          .map(({ entry }) => entry)
+          .sort((x, y) => y.createdAt - x.createdAt)
         let totalCost = 0
         for (const entry of entries) {
-          const info = await meshInfo(entry)
+          const info = await meshInfo(entry, pool)
           totalCost += info.cost
           list.push(
             `- ${entry.name} (${entry.id}): ${entry.status}${entry.retry ? ` retry#${entry.retry.attempt}` : ""}${entry.error ? ` — ${trunc(entry.error, 200)}` : ""} · ${entry.agent}/${shortModel(entry.model)}${entry.variant ? `#${entry.variant}` : ""} · group ${entry.group} · ${fmtCost(info.cost)}${entry.turns ? ` · ${entry.turns} turns` : ""}`,
           )
         }
-        const timerList = [...timers.values()]
-          .filter((t) => meshRoot(t.sessionID) === root)
-          .map((t) => {
+        const timerRoots = await Promise.all(
+          [...timers.values()].map(async (timer) => ({
+            timer,
+            root: await resolveSessionRoot(timer.sessionID),
+          })),
+        )
+        const timerList = timerRoots
+          .filter(({ root: timerRoot }) => timerRoot === root)
+          .map(({ timer: t }) => {
             const remainS = Math.max(0, Math.round((t.fireAt - Date.now()) / 1000))
             return `- ${t.id}: fires ${new Date(t.fireAt).toISOString()} (in ${remainS}s${t.restored ? ", restored after restart" : ""}) — ${trunc(t.message, 80)}`
           })
-        const allowed = peerAllowed.get(root)
+        const allowed = (await mergedPeerAllowed()).get(root)
         return [
           `mesh of session ${root} (${entries.length + 1} agents, total ${fmtCost(totalCost)}):`,
           ...list,
@@ -1421,7 +2275,7 @@ export default {
           sessionID = caller.parentID
           label = "main"
         } else {
-          const entry = resolveAgent(target)
+          const entry = await resolveLiveAgent(target)
           if (entry) {
             sessionID = entry.id
             label = entry.name
@@ -1480,7 +2334,7 @@ export default {
       name: "agent_send",
       description:
         `Send a message to any agent in the mesh.\n` +
-        `- Main agent → subagent: instruction delivered to the subagent session (queued while busy, otherwise it starts working).\n` +
+        `- Main agent → subagent: instruction delivered to the subagent session (steering input: it is read at the agent's next step boundary, even mid-turn).\n` +
         `- Subagent → "parent": proactive report to the main agent; it is woken with your message.\n` +
         `- Subagent → subagent: peer messaging, only allowed after the main agent enabled it with allow_peer_messaging (which requires the user's explicit consent). Rejected otherwise.\n` +
         `\`target\` is a subagent name or session id, or "parent"/"main" from inside a subagent.`,
@@ -1505,7 +2359,7 @@ export default {
           if (!caller) return `failed: "parent"/"main" is only usable inside a subagent; this session is the main agent`
           const payload = meshMessage(fromLabel, "main", text, caller.group)
           await notifySession(caller.parentID, payload)
-          return `sent to the main agent (queued if busy, wakes it when idle). Your message:\n${payload}`
+          return `sent to the main agent (steering input: it is read at its next step boundary). Your message:\n${payload}`
         }
 
         // → self
@@ -1513,24 +2367,33 @@ export default {
           return "failed: cannot send a message to yourself"
         }
 
-        const entry = resolveAgent(target)
+        const entry = await resolveLiveAgent(target)
         if (!entry) {
           return `failed: unknown agent "${target}". Use agent_list() to see every agent in the mesh.`
         }
-
-        // Main agent → subagent (also subagent → its own child)
-        if (!caller || entry.parentID === caller.id) {
+        const callerRoot = caller
+          ? await resolveSessionRoot(caller.id)
+          : await resolveSessionRoot(context.sessionID)
+        const entryRoot = await resolveSessionRoot(entry.id)
+        const deliver = async () => {
           const r = await sendToSubagent(entry, text, fromLabel)
           if (r === "failed") return `failed to deliver to ${entry.name}: ${entry.error}`
-          return r === "queued"
-            ? `queued; ${entry.name} is busy, runs after the current turn`
-            : `sent; ${entry.name} is working on it`
+          return `sent; ${entry.name} sees it at its next step boundary (mid-turn steering)`
         }
 
+        // Main agent → subagent anywhere in the same mesh (also subagent → its own child)
+        if (!caller) {
+          if (entryRoot !== callerRoot) {
+            return `failed: ${entry.name} is not in your mesh; cross-mesh messaging is not supported.`
+          }
+          return deliver()
+        }
+        if (entry.parentID === caller.id) return deliver()
+
         // Subagent → peer (gated)
-        if (entry.parentID === caller.parentID || meshRoot(entry.id) === meshRoot(caller.id)) {
-          if (!peerMessagingAllowed(caller, entry)) {
-            const allowed = peerAllowed.get(meshRoot(caller.id))
+        if (entry.parentID === caller.parentID || entryRoot === callerRoot) {
+          if (!(await peerMessagingAllowed(caller, entry))) {
+            const allowed = (await mergedPeerAllowed()).get(callerRoot)
             return (
               `failed: peer messaging is not enabled between your group "${caller.group}" and "${entry.group}" ` +
               `(${allowed ? `enabled: ${[...allowed].join(", ")}` : "nothing enabled"}). ` +
@@ -1540,7 +2403,7 @@ export default {
           }
           const payload = meshMessage(fromLabel, entry.name, text, entry.group)
           await notifySession(entry.id, payload)
-          return `sent to peer ${entry.name} (delivered as a notification; queued if it is busy).`
+          return `sent to peer ${entry.name} (steering input: read at its next step boundary).`
         }
 
         return `failed: ${entry.name} is not in your mesh; cross-mesh messaging is not supported.`
@@ -1558,15 +2421,15 @@ export default {
         ["target"],
       ),
       async execute(args) {
-        const entry = resolveAgent(String(args?.target ?? ""))
+        const entry = await resolveLiveAgent(String(args?.target ?? ""))
         if (!entry) return `failed: unknown subagent "${args?.target}"`
         try {
           await ctx.session.interrupt({ sessionID: entry.id, resume: false })
         } catch (e) {
           return `interrupt failed: ${errMsg(e)}`
         }
-        setStatus(entry, "interrupted")
-        checkGroup(entry)
+        await setAgentStatus(entry, "interrupted")
+        await checkGroup(entry)
         return `interrupted; ${entry.name} is alive with full context, use agent_send to redirect`
       },
     })
@@ -1583,7 +2446,7 @@ export default {
         ["target"],
       ),
       async execute(args) {
-        const entry = resolveAgent(String(args?.target ?? ""))
+        const entry = await resolveLiveAgent(String(args?.target ?? ""))
         if (!entry) return `failed: unknown subagent "${args?.target}"`
         return await stopAgent(entry)
       },
@@ -1611,7 +2474,7 @@ export default {
         }
         const enabled = args?.enabled === true
         const group = args?.group?.trim()
-        const root = meshRoot(context.sessionID)
+        const root = await resolveSessionRoot(context.sessionID)
         let allowed = peerAllowed.get(root)
         if (!allowed) {
           allowed = new Set()
@@ -1625,7 +2488,7 @@ export default {
           allowed.clear()
         }
         if (allowed.size === 0) peerAllowed.delete(root)
-        persistRegistry()
+        await persistPeer(root, peerAllowed.get(root))
         const scope = group || "ALL groups"
         return enabled
           ? `peer messaging ENABLED for ${scope}. Subagents can now use agent_send/broadcast on each other within that scope.`
@@ -1682,11 +2545,14 @@ export default {
         const message = String(args?.message ?? "")
         if (!Number.isFinite(time) || time <= 0) return "failed: 'time' must be a positive number of seconds"
         if (!message.trim()) return "failed: 'message' is required"
-        const id = `timer-${++timerSeq}`
+        const id = `timer-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`
         const sessionID = context.sessionID
         const fireAt = Date.now() + time * 1000
-        scheduleTimer({ id, sessionID, message, fireAt }, false)
-        persistRegistry()
+        // Unique per instance, so two instances setting timers at the same time
+        // can never overwrite each other's record.
+        const record: PersistedTimer = { id, sessionID, message, fireAt }
+        scheduleTimer(record, false)
+        await persistTimerRecord(record)
         return `timer ${id} set: this session will be woken in ${time}s with your message (async, no blocking; persisted across server restarts)`
       },
     })
@@ -1727,6 +2593,10 @@ export default {
     log(`v${PLUGIN_VERSION} loaded for ${ctx.location.directory}`)
 
     return () => {
+      // Prevent queued storage writes and background reconciliation from
+      // running after this instance has been torn down.
+      disposed = true
+      if (leaderTimer !== undefined) clearTimeout(leaderTimer)
       for (const t of timers.values()) clearTimeout(t.timer)
       timers.clear()
       for (const registration of registrations) void registration.dispose().catch(() => {})
@@ -1739,6 +2609,8 @@ export default {
       peerAllowed.clear()
       rootStatus.clear()
       costCache.clear()
+      initialPrompts.clear()
+      sessionParents.clear()
     }
   },
 } satisfies PluginNS.Plugin
