@@ -62,6 +62,37 @@ git clone https://github.com/itheamyvalgulious/opencode-extended-subagent.git \
 
 The TUI sidebar is loaded automatically through the package's `./tui` export — there is no separate install step.
 
+## Configuration
+
+Plugin options live on the plugin entry in `~/.config/opencode/opencode.json`. A plain-string entry cannot carry
+options, so use the object form:
+
+```jsonc
+// ~/.config/opencode/opencode.json
+{
+  "plugins": [
+    {
+      "package": "/home/you/.config/opencode/plugins/opencode-extended-subagent",
+      "options": {
+        "mesh_models": ["anthropic/*", "google/gemini-3-pro"]
+      }
+    }
+  ]
+}
+```
+
+`mesh_models` limits what the `mesh_models()` tool lists, so the whole model catalog does not have to enter the
+context:
+
+- `"provider/model-id"` — one exact model;
+- `"provider/*"` — every model of that provider;
+- `"provider"` — same as `provider/*`;
+- `"prefix*"` — prefix match on `provider/model-id`;
+- `"*"` — every model.
+
+A comma-separated string also works, e.g. `"anthropic/*, openai/gpt-6"`. Without the option, every model is listed.
+The option only affects `mesh_models()` output; `spawn` / `swarm` still validate against the real model catalog.
+
 ## Quick start
 
 Ask the main agent for a batch, for example:
@@ -111,7 +142,7 @@ This creates `audit-1`, `audit-2`, `audit-3` in the same group.
 | `agent_interrupt` | `target` | Interrupt the current turn; the subagent stays alive with its full context. |
 | `agent_stop` | `target` | Force-stop a subagent (terminal state; the session is kept). |
 | `allow_peer_messaging` | `enabled`, `group?` | Main-agent-only gate for subagent↔subagent messaging. Omit `group` to affect all groups. Only call with explicit user consent. |
-| `mesh_models` | — | List available models with their supported variants, plus subagent-capable agents. No API calls, no token usage. |
+| `mesh_models` | — | List the models (`provider/model-id`) and subagent-capable agent ids accepted by spawn/swarm. No API calls, no token usage. The model list can be limited with the `mesh_models` plugin option. |
 | `set_timer` | `time`, `message` | Wake the calling session once after `time` seconds. Persisted and rebuilt after a server restart. |
 
 The plugin also injects orchestration rules into the system prompt of every main session and mesh rules into every

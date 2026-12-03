@@ -58,6 +58,35 @@ git clone https://github.com/itheamyvalgulious/opencode-extended-subagent.git \
 
 TUI 侧边栏通过包内的 `./tui` 导出自动加载, 无需单独安装。
 
+## 配置
+
+插件选项写在 `~/.config/opencode/opencode.json` 的插件条目里。纯字符串条目无法传选项, 需要改成对象形式:
+
+```jsonc
+// ~/.config/opencode/opencode.json
+{
+  "plugins": [
+    {
+      "package": "/home/you/.config/opencode/plugins/opencode-extended-subagent",
+      "options": {
+        "mesh_models": ["anthropic/*", "google/gemini-3-pro"]
+      }
+    }
+  ]
+}
+```
+
+`mesh_models` 用于限制 `mesh_models()` 工具只列出一部分模型, 避免把全部 provider 的模型都塞进上下文:
+
+- `"provider/model-id"` — 精确匹配一个模型;
+- `"provider/*"` — 该 provider 的全部模型;
+- `"provider"` — 同上(等价于 `provider/*`);
+- `"prefix*"` — 按 `provider/model-id` 前缀匹配;
+- `"*"` — 全部模型。
+
+也接受逗号分隔的字符串, 例如 `"anthropic/*, openai/gpt-6"`。不配置时列出全部模型。
+该选项只影响 `mesh_models()` 的展示, `spawn` / `swarm` 仍按真实可用的模型校验。
+
 ## 快速上手
 
 直接要求主 agent 批量处理, 例如:
@@ -106,7 +135,7 @@ swarm(prompt: "审计 {{fill}} 的注入与越权问题。只报告, 不要修�
 | `agent_interrupt` | `target` | 中断当前轮, subagent 保留完整上下文继续存活。 |
 | `agent_stop` | `target` | 强行停止 subagent(终态, 会话保留)。 |
 | `allow_peer_messaging` | `enabled`, `group?` | 仅主 agent 可调用的 subagent 互通门控。省略 `group` 表示全部组。只有用户明确同意后才能调用。 |
-| `mesh_models` | — | 列出可用模型及其支持档位, 以及 subagent 型 agent。不发起 API 调用, 不消耗 token。 |
+| `mesh_models` | — | 列出可用于 spawn/swarm 的模型 id(`provider/model-id`)与 subagent 型 agent id。不发起 API 调用, 不消耗 token。可用插件选项 `mesh_models` 限制只列一部分。 |
 | `set_timer` | `time`, `message` | `time` 秒后唤醒调用方会话一次。持久化, server 重启后自动重建。 |
 
 插件还会向每个主会话注入编排规则、向每个 subagent 会话注入 mesh 规则, 因此 agent 无需额外配置就能理解组语义、

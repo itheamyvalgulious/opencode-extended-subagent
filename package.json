@@ -1,6 +1,6 @@
 {
   "name": "opencode-extended-subagent",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Subagent orchestration plugin for OpenCode v2: explicit spawn/swarm contracts, agent-mesh messaging, feedback groups, persistent timers, restart recovery, and a live subagent sidebar.",
   "type": "module",
   "license": "GPL-3.0-only",

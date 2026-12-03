@@ -30,7 +30,7 @@ import type { MeshAgentInfo, MeshAgentStatus } from "./rpc.ts"
 // ── Constants ─────────────────────────────────────────────────────────────
 
 const PLUGIN_ID = "extended.subagent"
-const PLUGIN_VERSION = "1.3.0"
+const PLUGIN_VERSION = "1.4.0"
 const DEFAULT_AGENT = "general"
 const PART_LIMIT = 300
 const DEFAULT_TAIL = 6
@@ -215,6 +215,34 @@ const shortModel = (model: string): string => {
   return slash >= 0 ? model.slice(slash + 1) : model
 }
 
+/**
+ * Compile the optional `mesh_models` plugin option into a predicate.
+ * Accepted forms: a string (comma-separated) or an array of entries, where an
+ * entry is `*`, `provider/*`, `provider`, a `prefix*`, or an exact
+ * `provider/model-id`. Returns undefined when nothing is configured, meaning
+ * mesh_models() lists everything.
+ */
+const compileModelFilter = (value: unknown): ((model: string) => boolean) | undefined => {
+  const raw = Array.isArray(value)
+    ? value
+    : typeof value === "string"
+      ? value.split(",")
+      : []
+  const patterns = raw.map((v) => String(v ?? "").trim()).filter(Boolean)
+  if (patterns.length === 0) return undefined
+  return (model: string) => {
+    const slash = model.indexOf("/")
+    const provider = slash > 0 ? model.slice(0, slash) : ""
+    return patterns.some((p) => {
+      if (p === "*") return true
+      if (p.endsWith("/*")) return provider === p.slice(0, -2)
+      if (p.endsWith("*")) return model.startsWith(p.slice(0, -1))
+      if (!p.includes("/")) return provider === p
+      return model === p
+    })
+  }
+}
+
 const statusGlyph = (status: MeshAgentStatus): string => {
   switch (status) {
     case "busy":
@@ -247,7 +275,7 @@ const MAIN_RULES = `<extended-subagent-system>
 
 You orchestrate subagents through the extended-subagent plugin:
 
-- \`spawn(prompt, name, model, variant, group, agent?)\` — Spawn one subagent and give it an initial instruction. NON-BLOCKING. \`name\`, \`model\`, \`variant\` and \`group\` are REQUIRED. \`model\` is 'provider/model-id' (e.g. \`anthropic/claude-sonnet-4-5\`); use \`mesh_models()\` to list available models and their supported variants. \`agent\` is the OpenCode agent id the subagent runs as (default "${DEFAULT_AGENT}"; subagent-capable only). Unlike the native task/subagent tool, this spawn always records the group, model and variant you choose.
+- \`spawn(prompt, name, model, variant, group, agent?)\` — Spawn one subagent and give it an initial instruction. NON-BLOCKING. \`name\`, \`model\`, \`variant\` and \`group\` are REQUIRED. \`model\` is 'provider/model-id' (e.g. \`anthropic/claude-sonnet-4-5\`); use \`mesh_models()\` for the model list. \`agent\` is the OpenCode agent id the subagent runs as (default "${DEFAULT_AGENT}"; subagent-capable only). Unlike the native task/subagent tool, this spawn always records the group, model and variant you choose.
 - \`swarm(prompt, items, name, model, variant, group, agent?)\` — Spawn a whole group at once: every entry of \`items\` replaces \`${FILL_TOKEN}\` in \`prompt\`, producing one subagent per item, all in the same feedback group, named name-1..N.
 - \`broadcast(group, text)\` — Send one message to every subagent of one of your groups at once.
 - \`agent_list()\` — List every agent in your mesh (subagents + root) with live status, plus your active timers. NEVER poll it to check completion: group completion wakes you automatically.
@@ -256,7 +284,7 @@ You orchestrate subagents through the extended-subagent plugin:
 - \`agent_interrupt(target)\` — Interrupt a subagent's current turn; it stays alive with full context.
 - \`agent_stop(target)\` — Force-stop a subagent (terminal state, kept in the list as stopped).
 - \`allow_peer_messaging(enabled, group?)\` — Gate for subagent-to-subagent messaging. ONLY call it after the user EXPLICITLY consented to subagents talking to each other; the tool is the technical gate, the consent rule is yours to enforce. Omit \`group\` to allow all groups, or pass one group id.
-- \`mesh_models()\` — List available models (with supported variants) and subagent-capable agents for spawn/swarm.
+- \`mesh_models()\` — List the models ('provider/model-id' only) and subagent-capable agent ids for spawn/swarm.
 - \`set_timer(time, message)\` — Async: after \`time\` seconds, wake this session once with \`message\`. Persisted: survives server restarts.
 
 ## 派生方式 (必须用 spawn)
@@ -317,6 +345,10 @@ const subagentRules = (name: string, group: string): string =>
 export default {
   id: PLUGIN_ID,
   async setup(ctx) {
+    const options = (ctx.options ?? {}) as Record<string, unknown>
+    /** Optional allowlist (plugin option `mesh_models`) for mesh_models() output. */
+    const modelFilter = compileModelFilter(options.mesh_models)
+
     const agents = new Map<string, MeshAgent>()
     const byName = new Map<string, string>()
     const groups = new Map<string, Map<string, GroupState>>()
@@ -1658,7 +1690,7 @@ export default {
 
     // ── Discovery ─────────────────────────────────────────────────────────
 
-    type ModelEntry = { model: string; label: string; variants: string[] }
+    type ModelEntry = { model: string; variants: string[] }
     type AgentEntry = { agent: string; mode: string; description: string }
 
     const discoverModels = async (): Promise<{ models: ModelEntry[]; agents: AgentEntry[] }> => {
@@ -1679,7 +1711,7 @@ export default {
           const variants = (m.variants ?? [])
             .map((v) => String(v?.id ?? ""))
             .filter(Boolean)
-          models.push({ model: `${m.providerID}/${m.id}`, label: m.name ?? m.id, variants })
+          models.push({ model: `${m.providerID}/${m.id}`, variants })
         }
       } catch (e) {
         logWarn("model.list failed", e)
@@ -1737,10 +1769,12 @@ export default {
       if (modelList.length > 0) {
         const known = modelList.find((m) => m.model === model)
         if (!known) {
-          const sample = modelList.slice(0, 25).map((m) => m.model).join(", ")
+          const visible = modelFilter ? modelList.filter((m) => modelFilter(m.model)) : modelList
+          const sampleList = visible.length > 0 ? visible : modelList
+          const sample = sampleList.slice(0, 25).map((m) => m.model).join(", ")
           return {
             ok: false,
-            error: `model '${model}' not found. Available (first 25): ${sample}${modelList.length > 25 ? ` …(+${modelList.length - 25})` : ""}. Use mesh_models() for the full list.`,
+            error: `model '${model}' not found. Available (first 25): ${sample}${sampleList.length > 25 ? ` …(+${sampleList.length - 25})` : ""}. Use mesh_models() for the full list.`,
           }
         }
         // Models that declare no variants accept the parameter and fall back
@@ -2501,22 +2535,24 @@ export default {
     await addTool({
       name: "mesh_models",
       description:
-        `List what spawn/swarm accept: available models ('provider/model-id' with their supported variants) and the subagent-capable agents.\n` +
-        `Pass the exact 'model' and 'variant' values to spawn/swarm. No API calls, no token consumption.`,
+        `List the models spawn/swarm accept as 'provider/model-id', plus the subagent-capable agent ids.\n` +
+        `Only ids are returned — pass them to spawn/swarm directly. No API calls, no token consumption.\n` +
+        `The model list can be limited by the plugin option 'mesh_models' (array of 'provider/model-id', ` +
+        `'provider/*', 'provider' or '*'); without it every available model is listed.`,
       input: objSchema({}, []),
       async execute() {
         const { models, agents: agentList } = await discoverModels()
+        const listed = modelFilter ? models.filter((m) => modelFilter(m.model)) : models
         return JSON.stringify(
           {
-            models: models.map((m) => ({
-              model: m.model,
-              label: m.label,
-              ...(m.variants.length > 0 ? { variants: m.variants } : {}),
-            })),
-            agents: agentList,
+            models: listed.map((m) => m.model),
+            agents: agentList.map((a) => a.agent),
+            variants: [...VARIANTS],
+            ...(modelFilter ? { filtered: true } : {}),
             note:
-              `Pass 'model' and 'variant' to spawn/swarm exactly as listed. Models without a 'variants' field fall back to the model default when a variant is passed. ` +
-              `'agent' selects the OpenCode agent the subagent runs as (default '${DEFAULT_AGENT}').`,
+              `Pass 'model' and 'variant' to spawn/swarm exactly as listed. ` +
+              `'agent' selects the OpenCode agent the subagent runs as (default '${DEFAULT_AGENT}').` +
+              (modelFilter ? ` The model list is restricted by the plugin option 'mesh_models'.` : ""),
             pluginVersion: PLUGIN_VERSION,
           },
           null,
